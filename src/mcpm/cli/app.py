@@ -1,0 +1,589 @@
+"""Typer + Rich CLI entrypoint consuming ``mcpm.core``."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Annotated
+
+import typer
+from rich.console import Console
+from rich.table import Table
+
+from mcpm.cli.events import RichEventSink
+from mcpm.core.downloader import BlobCache, DownloadManager, InstallSummary
+from mcpm.core.exceptions import LockfileError, McpmError
+from mcpm.core.models import (
+    InstallSide,
+    InstanceConfig,
+    Lockfile,
+    ModEntry,
+    ModLoader,
+    ModManifest,
+    ProviderRef,
+    SearchQuery,
+    SourceType,
+)
+from mcpm.core.solver import DependencyResolver
+from mcpm.core.sources import ModrinthSource, SourceRegistry
+from mcpm.core.storage import (
+    DEFAULT_LOCKFILE_NAME,
+    DEFAULT_MANIFEST_NAME,
+    compute_manifest_hash,
+    load_lockfile,
+    load_manifest,
+    save_lockfile,
+    save_manifest,
+    upsert_mod_in_manifest,
+)
+
+app = typer.Typer(
+    name="mcpm",
+    help="Modern cross-platform Minecraft Mod Package Manager & Launcher.",
+    no_args_is_help=True,
+)
+
+console = Console()
+err_console = Console(stderr=True)
+
+
+def create_registry() -> SourceRegistry:
+    """Build the default Phase 1 ``SourceRegistry`` (overridable in tests)."""
+    return SourceRegistry([ModrinthSource()])
+
+
+def create_download_manager(
+    *,
+    cache_dir: Path | None = None,
+    event_sink: RichEventSink | None = None,
+) -> DownloadManager:
+    """Build the default ``DownloadManager`` (overridable in tests)."""
+    cache = BlobCache(cache_dir) if cache_dir is not None else BlobCache()
+    return DownloadManager(cache=cache, event_sink=event_sink)
+
+
+def _manifest_path(project_dir: Path) -> Path:
+    return project_dir / DEFAULT_MANIFEST_NAME
+
+
+def _lockfile_path(project_dir: Path) -> Path:
+    return project_dir / DEFAULT_LOCKFILE_NAME
+
+
+@app.command()
+def init(
+    project_dir: Annotated[
+        Path,
+        typer.Option("--dir", "-d", help="Directory to initialize modlist.toml in."),
+    ] = Path("."),
+    name: Annotated[
+        str | None,
+        typer.Option("--name", "-n", help="Instance/modpack name (defaults to folder name)."),
+    ] = None,
+    mc: Annotated[
+        str,
+        typer.Option("--mc", "-m", help="Target Minecraft version (e.g. 1.21.4)."),
+    ] = "1.21.4",
+    loader: Annotated[
+        ModLoader,
+        typer.Option("--loader", "-l", help="Mod loader (fabric, neoforge, forge, quilt)."),
+    ] = ModLoader.FABRIC,
+    loader_version: Annotated[
+        str | None,
+        typer.Option("--loader-version", help="Optional pinned loader version."),
+    ] = None,
+    side: Annotated[
+        InstallSide,
+        typer.Option("--side", help="Target side (client, server, both)."),
+    ] = InstallSide.CLIENT,
+    force: Annotated[
+        bool,
+        typer.Option("--force", "-f", help="Overwrite an existing modlist.toml."),
+    ] = False,
+) -> None:
+    """Initialize a new declarative ``modlist.toml`` in the project directory."""
+    resolved_dir = project_dir.resolve()
+    manifest_file = _manifest_path(resolved_dir)
+    if manifest_file.exists() and not force:
+        err_console.print(
+            f"[red]Error:[/red] {manifest_file} already exists. Use --force to overwrite."
+        )
+        raise typer.Exit(code=1)
+
+    instance_name = name or resolved_dir.name or "minecraft-pack"
+    manifest = ModManifest(
+        instance=InstanceConfig(
+            name=instance_name,
+            minecraft_version=mc,
+            loader=loader,
+            loader_version=loader_version,
+            side=side,
+        )
+    )
+    save_manifest(manifest, manifest_file)
+    console.print(
+        f"[green]Initialized[/green] {manifest_file} "
+        f"([bold]{instance_name}[/bold], MC {mc}, {loader.value}, {side.value})"
+    )
+
+
+@app.command()
+def add(
+    mods: Annotated[
+        list[str],
+        typer.Argument(help="Mod slug/ID or '<source>:<slug>[@version]' specs to add."),
+    ],
+    project_dir: Annotated[
+        Path,
+        typer.Option("--dir", "-d", help="Directory containing modlist.toml."),
+    ] = Path("."),
+    version: Annotated[
+        str,
+        typer.Option("--version", "-v", help="Version constraint (e.g. '^0.6.0', '>=1.0.0')."),
+    ] = "*",
+    source: Annotated[
+        SourceType | None,
+        typer.Option("--source", "-s", help="Explicit source provider."),
+    ] = None,
+    side: Annotated[
+        InstallSide | None,
+        typer.Option("--side", help="Restrict this mod to client, server, or both."),
+    ] = None,
+    pinned: Annotated[
+        bool,
+        typer.Option("--pinned", help="Prevent future 'update' calls from upgrading this mod."),
+    ] = False,
+    no_lock: Annotated[
+        bool,
+        typer.Option("--no-lock", help="Only edit modlist.toml without resolving mods.lock."),
+    ] = False,
+    no_install: Annotated[
+        bool,
+        typer.Option("--no-install", help="Resolve and lock without downloading jars."),
+    ] = False,
+    mods_dir: Annotated[
+        Path | None,
+        typer.Option("--mods-dir", help="Target mods/ directory (defaults to <dir>/mods)."),
+    ] = None,
+    verbose: Annotated[bool, typer.Option("--verbose", help="Show detailed progress.")] = False,
+) -> None:
+    """Add one or more mods to ``modlist.toml``, resolve dependencies, and install."""
+    try:
+        asyncio.run(
+            _add_async(
+                mods=mods,
+                project_dir=project_dir.resolve(),
+                version=version,
+                source=source,
+                side=side,
+                pinned=pinned,
+                no_lock=no_lock,
+                no_install=no_install,
+                mods_dir=mods_dir,
+                verbose=verbose,
+            )
+        )
+    except McpmError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+
+async def _add_async(
+    *,
+    mods: list[str],
+    project_dir: Path,
+    version: str,
+    source: SourceType | None,
+    side: InstallSide | None,
+    pinned: bool,
+    no_lock: bool,
+    no_install: bool,
+    mods_dir: Path | None,
+    verbose: bool,
+) -> None:
+    manifest_file = _manifest_path(project_dir)
+    lock_file = _lockfile_path(project_dir)
+    manifest = load_manifest(manifest_file)
+    sink = RichEventSink(console, verbose=verbose)
+
+    async with create_registry() as registry:
+        for spec in mods:
+            parsed_source = source
+            parsed_identifier = spec
+            parsed_version = version
+
+            if ":" in spec and not spec.startswith(("http://", "https://")):
+                ref = ProviderRef.parse(spec)
+                parsed_source = ref.source
+                parsed_identifier = ref.project_id
+                if ref.version_id and parsed_version == "*":
+                    parsed_version = ref.version_id
+
+            project = await registry.resolve_project_with_fallback(
+                parsed_identifier,
+                preferred=parsed_source,
+                priority=manifest.sources.order,
+            )
+            entry = ModEntry(
+                source=project.ref.source,
+                id=project.ref.project_id,
+                slug=project.slug,
+                version=parsed_version,
+                side=side,
+                pinned=pinned,
+            )
+            manifest = upsert_mod_in_manifest(manifest_file, project.slug, entry)
+            console.print(
+                f"[green]+[/green] Added [bold]{project.name}[/bold] "
+                f"({project.ref.source.value}:{project.slug}, version={parsed_version})"
+            )
+
+        if no_lock:
+            return
+
+        resolver = DependencyResolver(registry, event_sink=sink)
+        resolution = await resolver.resolve(manifest)
+        for warning in resolution.warnings:
+            console.print(f"[yellow]Warning:[/yellow] {warning}")
+        save_lockfile(resolution.lockfile, lock_file)
+        console.print(
+            f"[green]Locked[/green] {len(resolution.lockfile.packages)} packages -> {lock_file}"
+        )
+
+    if not no_install:
+        target_mods_dir = (mods_dir or (project_dir / "mods")).resolve()
+        async with create_download_manager(event_sink=sink) as downloader:
+            summary = await downloader.install_lockfile(resolution.lockfile, target_mods_dir)
+        _print_install_summary(summary)
+
+
+@app.command()
+def install(
+    project_dir: Annotated[
+        Path,
+        typer.Option("--dir", "-d", help="Directory containing modlist.toml and mods.lock."),
+    ] = Path("."),
+    mods_dir: Annotated[
+        Path | None,
+        typer.Option("--mods-dir", help="Target mods/ directory (defaults to <dir>/mods)."),
+    ] = None,
+    side: Annotated[
+        InstallSide | None,
+        typer.Option("--side", help="Override install side (client, server, both)."),
+    ] = None,
+    frozen: Annotated[
+        bool,
+        typer.Option("--frozen", help="Fail if mods.lock is missing or out of date."),
+    ] = False,
+    resolve: Annotated[
+        bool,
+        typer.Option("--resolve", help="Force re-resolving mods.lock from modlist.toml."),
+    ] = False,
+    sync: Annotated[
+        bool,
+        typer.Option("--sync/--no-sync", help="Remove stale .jar files not in mods.lock."),
+    ] = True,
+    verbose: Annotated[bool, typer.Option("--verbose", help="Show detailed progress.")] = False,
+) -> None:
+    """Install verified mods from ``mods.lock`` (resolving first if needed)."""
+    try:
+        asyncio.run(
+            _install_async(
+                project_dir=project_dir.resolve(),
+                mods_dir=mods_dir,
+                side=side,
+                frozen=frozen,
+                force_resolve=resolve,
+                sync=sync,
+                verbose=verbose,
+            )
+        )
+    except McpmError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+
+async def _install_async(
+    *,
+    project_dir: Path,
+    mods_dir: Path | None,
+    side: InstallSide | None,
+    frozen: bool,
+    force_resolve: bool,
+    sync: bool,
+    verbose: bool,
+) -> None:
+    manifest_file = _manifest_path(project_dir)
+    lock_file = _lockfile_path(project_dir)
+    sink = RichEventSink(console, verbose=verbose)
+
+    manifest = load_manifest(manifest_file)
+    expected_hash = compute_manifest_hash(manifest)
+
+    lockfile: Lockfile | None = None
+    if lock_file.exists():
+        lockfile = load_lockfile(lock_file)
+
+    needs_resolve = force_resolve or lockfile is None or lockfile.manifest_hash != expected_hash
+    if needs_resolve:
+        if frozen:
+            reason = (
+                f"{lock_file} is missing"
+                if lockfile is None
+                else f"{lock_file} is out of sync with {manifest_file}"
+            )
+            raise LockfileError(f"Frozen install aborted: {reason}")
+
+        async with create_registry() as registry:
+            resolver = DependencyResolver(registry, event_sink=sink)
+            resolution = await resolver.resolve(manifest, existing_lockfile=lockfile)
+            for warning in resolution.warnings:
+                console.print(f"[yellow]Warning:[/yellow] {warning}")
+            lockfile = resolution.lockfile
+            save_lockfile(lockfile, lock_file)
+            console.print(f"[green]Updated[/green] {lock_file}")
+
+    assert lockfile is not None
+    target_mods_dir = (mods_dir or (project_dir / "mods")).resolve()
+    async with create_download_manager(event_sink=sink) as downloader:
+        summary = await downloader.install_lockfile(
+            lockfile,
+            target_mods_dir,
+            side=side,
+            sync=sync,
+        )
+    _print_install_summary(summary)
+
+
+@app.command()
+def update(
+    mods: Annotated[
+        list[str] | None,
+        typer.Argument(help="Specific mod names to upgrade (omit to update all unpinned mods)."),
+    ] = None,
+    project_dir: Annotated[
+        Path,
+        typer.Option("--dir", "-d", help="Directory containing modlist.toml."),
+    ] = Path("."),
+    mods_dir: Annotated[
+        Path | None,
+        typer.Option("--mods-dir", help="Target mods/ directory (defaults to <dir>/mods)."),
+    ] = None,
+    no_install: Annotated[
+        bool,
+        typer.Option("--no-install", help="Update mods.lock without downloading jars."),
+    ] = False,
+    sync: Annotated[
+        bool,
+        typer.Option("--sync/--no-sync", help="Remove stale .jar files not in mods.lock."),
+    ] = True,
+    verbose: Annotated[bool, typer.Option("--verbose", help="Show detailed progress.")] = False,
+) -> None:
+    """Re-resolve latest compatible versions within ``modlist.toml`` constraints."""
+    try:
+        asyncio.run(
+            _update_async(
+                mods=mods,
+                project_dir=project_dir.resolve(),
+                mods_dir=mods_dir,
+                no_install=no_install,
+                sync=sync,
+                verbose=verbose,
+            )
+        )
+    except McpmError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+
+async def _update_async(
+    *,
+    mods: list[str] | None,
+    project_dir: Path,
+    mods_dir: Path | None,
+    no_install: bool,
+    sync: bool,
+    verbose: bool,
+) -> None:
+    manifest_file = _manifest_path(project_dir)
+    lock_file = _lockfile_path(project_dir)
+    sink = RichEventSink(console, verbose=verbose)
+
+    manifest = load_manifest(manifest_file)
+    old_lock = load_lockfile(lock_file) if lock_file.exists() else None
+    upgrade_targets = set(mods) if mods else None
+
+    async with create_registry() as registry:
+        resolver = DependencyResolver(registry, event_sink=sink)
+        resolution = await resolver.resolve(
+            manifest,
+            existing_lockfile=old_lock,
+            upgrade_mods=upgrade_targets,
+        )
+        for warning in resolution.warnings:
+            console.print(f"[yellow]Warning:[/yellow] {warning}")
+
+    new_lock = resolution.lockfile
+    save_lockfile(new_lock, lock_file)
+    _print_lock_diff(old_lock, new_lock)
+
+    if not no_install:
+        target_mods_dir = (mods_dir or (project_dir / "mods")).resolve()
+        async with create_download_manager(event_sink=sink) as downloader:
+            summary = await downloader.install_lockfile(new_lock, target_mods_dir, sync=sync)
+        _print_install_summary(summary)
+
+
+@app.command()
+def search(
+    query: Annotated[str, typer.Argument(help="Search terms for finding mods.")],
+    mc: Annotated[
+        str | None,
+        typer.Option("--mc", "-m", help="Filter by Minecraft version."),
+    ] = None,
+    loader: Annotated[
+        ModLoader | None,
+        typer.Option("--loader", "-l", help="Filter by mod loader."),
+    ] = None,
+    limit: Annotated[int, typer.Option("--limit", min=1, max=50)] = 10,
+) -> None:
+    """Search for mods across configured package sources."""
+    try:
+        asyncio.run(_search_async(query=query, mc=mc, loader=loader, limit=limit))
+    except McpmError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+
+async def _search_async(
+    *,
+    query: str,
+    mc: str | None,
+    loader: ModLoader | None,
+    limit: int,
+) -> None:
+    search_query = SearchQuery(query=query, game_version=mc, loader=loader, limit=limit)
+    async with create_registry() as registry:
+        results = await registry.search_all(search_query)
+
+    table = Table(title=f"Search results for '{query}'")
+    table.add_column("Source", style="cyan")
+    table.add_column("Slug", style="bold green")
+    table.add_column("Name")
+    table.add_column("Downloads", justify="right")
+    table.add_column("Summary")
+
+    total = 0
+    for result in results:
+        for hit in result.hits:
+            total += 1
+            downloads = f"{hit.downloads:,}" if hit.downloads is not None else "-"
+            table.add_row(
+                hit.ref.source.value,
+                hit.slug,
+                hit.name,
+                downloads,
+                hit.summary[:72] + ("…" if len(hit.summary) > 72 else ""),
+            )
+
+    if total == 0:
+        console.print("[yellow]No matching mods found.[/yellow]")
+        return
+    console.print(table)
+
+
+@app.command(name="list")
+def list_mods(
+    project_dir: Annotated[
+        Path,
+        typer.Option("--dir", "-d", help="Directory containing modlist.toml."),
+    ] = Path("."),
+) -> None:
+    """List declared mods and their resolved lockfile versions."""
+    try:
+        resolved_dir = project_dir.resolve()
+        manifest = load_manifest(_manifest_path(resolved_dir))
+        lock_file = _lockfile_path(resolved_dir)
+        lockfile = load_lockfile(lock_file) if lock_file.exists() else None
+    except McpmError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    locked_map = lockfile.by_name() if lockfile else {}
+    table = Table(
+        title=(
+            f"{manifest.instance.name} — MC {manifest.instance.minecraft_version} "
+            f"({manifest.instance.loader.value})"
+        )
+    )
+    table.add_column("Mod", style="bold")
+    table.add_column("Kind")
+    table.add_column("Constraint")
+    table.add_column("Locked Version", style="green")
+    table.add_column("Source", style="cyan")
+
+    for name in sorted(manifest.mods):
+        entry = manifest.mods[name]
+        locked = locked_map.get(name)
+        table.add_row(
+            name,
+            "explicit" if entry.enabled else "disabled",
+            entry.version,
+            locked.version if locked else "[dim]unlocked[/dim]",
+            locked.source.value if locked else (entry.source.value if entry.source else "-"),
+        )
+
+    for name, locked in sorted(locked_map.items()):
+        if not locked.explicit and name not in manifest.mods:
+            table.add_row(
+                name,
+                "[dim]transitive[/dim]",
+                "-",
+                locked.version,
+                locked.source.value,
+            )
+
+    console.print(table)
+
+
+def _print_install_summary(summary: InstallSummary) -> None:
+    console.print(
+        f"[bold]Done:[/bold] {len(summary.installed)} downloaded, "
+        f"{len(summary.cached)} cached, {len(summary.removed)} removed"
+        + (f", {len(summary.skipped)} skipped (side)" if summary.skipped else "")
+    )
+
+
+def _print_lock_diff(old_lock: Lockfile | None, new_lock: Lockfile) -> None:
+    old_map = old_lock.by_name() if old_lock else {}
+    new_map = new_lock.by_name()
+
+    all_names = sorted(set(old_map) | set(new_map))
+    changes: list[tuple[str, str, str, str]] = []
+    for name in all_names:
+        old_pkg = old_map.get(name)
+        new_pkg = new_map.get(name)
+        if old_pkg is None and new_pkg is not None:
+            changes.append(("added", name, "-", new_pkg.version))
+        elif old_pkg is not None and new_pkg is None:
+            changes.append(("removed", name, old_pkg.version, "-"))
+        elif (
+            old_pkg is not None
+            and new_pkg is not None
+            and old_pkg.version_id != new_pkg.version_id
+        ):
+            changes.append(("updated", name, old_pkg.version, new_pkg.version))
+
+    if not changes:
+        console.print("[green]All packages are already up to date.[/green]")
+        return
+
+    table = Table(title="Lockfile Changes")
+    table.add_column("Action")
+    table.add_column("Package", style="bold")
+    table.add_column("Previous")
+    table.add_column("New", style="green")
+    for action, name, old_ver, new_ver in changes:
+        style = {"added": "green", "updated": "cyan", "removed": "red"}[action]
+        table.add_row(f"[{style}]{action}[/{style}]", name, old_ver, new_ver)
+    console.print(table)

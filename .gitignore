@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Desktop (Tauri v2 + Vue 3)
+desktop/node_modules/
+desktop/dist/
+desktop/src-tauri/target/
+
+# Local runtime / cache / Minecraft instances
+.mcpm/
+*.jar
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
