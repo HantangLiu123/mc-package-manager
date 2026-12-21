@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 from typing import Annotated
 
@@ -11,11 +12,13 @@ from rich.console import Console
 from rich.table import Table
 
 from mcpm.cli.events import RichEventSink
+from mcpm.core.dedup import deduplicate_search_results
 from mcpm.core.downloader import BlobCache, DownloadManager, InstallSummary
 from mcpm.core.exceptions import LockfileError, McpmError
 from mcpm.core.models import (
     InstallSide,
     InstanceConfig,
+    LockedPackage,
     Lockfile,
     ModEntry,
     ModLoader,
@@ -25,7 +28,14 @@ from mcpm.core.models import (
     SourceType,
 )
 from mcpm.core.solver import DependencyResolver
-from mcpm.core.sources import ModrinthSource, SourceRegistry
+from mcpm.core.sources import (
+    CurseForgeSource,
+    DirectUrlSource,
+    GitHubReleasesSource,
+    ModrinthSource,
+    PackageSource,
+    SourceRegistry,
+)
 from mcpm.core.storage import (
     DEFAULT_LOCKFILE_NAME,
     DEFAULT_MANIFEST_NAME,
@@ -48,8 +58,13 @@ err_console = Console(stderr=True)
 
 
 def create_registry() -> SourceRegistry:
-    """Build the default Phase 1 ``SourceRegistry`` (overridable in tests)."""
-    return SourceRegistry([ModrinthSource()])
+    """Build the default multi-source ``SourceRegistry`` (overridable in tests)."""
+    sources: list[PackageSource] = [ModrinthSource()]
+    if os.environ.get("CURSEFORGE_API_KEY"):
+        sources.append(CurseForgeSource())
+    sources.append(GitHubReleasesSource())
+    sources.append(DirectUrlSource())
+    return SourceRegistry(sources)
 
 
 def create_download_manager(
@@ -212,7 +227,10 @@ async def _add_async(
             parsed_identifier = spec
             parsed_version = version
 
-            if ":" in spec and not spec.startswith(("http://", "https://")):
+            if spec.startswith(("http://", "https://")):
+                parsed_source = SourceType.DIRECT
+                parsed_identifier = spec
+            elif ":" in spec:
                 ref = ProviderRef.parse(spec)
                 parsed_source = ref.source
                 parsed_identifier = ref.project_id
@@ -224,14 +242,23 @@ async def _add_async(
                 preferred=parsed_source,
                 priority=manifest.sources.order,
             )
-            entry = ModEntry(
-                source=project.ref.source,
-                id=project.ref.project_id,
-                slug=project.slug,
-                version=parsed_version,
-                side=side,
-                pinned=pinned,
-            )
+            if project.ref.source is SourceType.DIRECT:
+                entry = ModEntry(
+                    source=SourceType.DIRECT,
+                    url=project.project_url,
+                    version=parsed_version,
+                    side=side,
+                    pinned=pinned,
+                )
+            else:
+                entry = ModEntry(
+                    source=project.ref.source,
+                    id=project.ref.project_id,
+                    slug=project.slug,
+                    version=parsed_version,
+                    side=side,
+                    pinned=pinned,
+                )
             manifest = upsert_mod_in_manifest(manifest_file, project.slug, entry)
             console.print(
                 f"[green]+[/green] Added [bold]{project.name}[/bold] "
@@ -445,11 +472,28 @@ def search(
         ModLoader | None,
         typer.Option("--loader", "-l", help="Filter by mod loader."),
     ] = None,
+    source: Annotated[
+        SourceType | None,
+        typer.Option("--source", "-s", help="Restrict search to a single provider."),
+    ] = None,
     limit: Annotated[int, typer.Option("--limit", min=1, max=50)] = 10,
+    no_dedup: Annotated[
+        bool,
+        typer.Option("--no-dedup", help="Disable cross-platform search deduplication."),
+    ] = False,
 ) -> None:
     """Search for mods across configured package sources."""
     try:
-        asyncio.run(_search_async(query=query, mc=mc, loader=loader, limit=limit))
+        asyncio.run(
+            _search_async(
+                query=query,
+                mc=mc,
+                loader=loader,
+                source=source,
+                limit=limit,
+                dedup=not no_dedup,
+            )
+        )
     except McpmError as exc:
         err_console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(code=1) from exc
@@ -460,33 +504,40 @@ async def _search_async(
     query: str,
     mc: str | None,
     loader: ModLoader | None,
+    source: SourceType | None,
     limit: int,
+    dedup: bool,
 ) -> None:
     search_query = SearchQuery(query=query, game_version=mc, loader=loader, limit=limit)
     async with create_registry() as registry:
-        results = await registry.search_all(search_query)
+        target_sources = [source] if source is not None else None
+        results = await registry.search_all(search_query, sources=target_sources)
+
+    hits = (
+        deduplicate_search_results(results)
+        if dedup
+        else [hit for res in results for hit in res.hits]
+    )
 
     table = Table(title=f"Search results for '{query}'")
-    table.add_column("Source", style="cyan")
+    table.add_column("Sources", style="cyan")
     table.add_column("Slug", style="bold green")
     table.add_column("Name")
     table.add_column("Downloads", justify="right")
     table.add_column("Summary")
 
-    total = 0
-    for result in results:
-        for hit in result.hits:
-            total += 1
-            downloads = f"{hit.downloads:,}" if hit.downloads is not None else "-"
-            table.add_row(
-                hit.ref.source.value,
-                hit.slug,
-                hit.name,
-                downloads,
-                hit.summary[:72] + ("…" if len(hit.summary) > 72 else ""),
-            )
+    for hit in hits[:limit]:
+        downloads = f"{hit.downloads:,}" if hit.downloads is not None else "-"
+        all_sources = [hit.ref.source.value, *(s.value for s in hit.external_ids)]
+        table.add_row(
+            ", ".join(all_sources),
+            hit.slug,
+            hit.name,
+            downloads,
+            hit.summary[:72] + ("…" if len(hit.summary) > 72 else ""),
+        )
 
-    if total == 0:
+    if not hits:
         console.print("[yellow]No matching mods found.[/yellow]")
         return
     console.print(table)
@@ -525,12 +576,17 @@ def list_mods(
     for name in sorted(manifest.mods):
         entry = manifest.mods[name]
         locked = locked_map.get(name)
+        source_display = (
+            _format_locked_sources(locked)
+            if locked
+            else (entry.source.value if entry.source else "-")
+        )
         table.add_row(
             name,
             "explicit" if entry.enabled else "disabled",
             entry.version,
             locked.version if locked else "[dim]unlocked[/dim]",
-            locked.source.value if locked else (entry.source.value if entry.source else "-"),
+            source_display,
         )
 
     for name, locked in sorted(locked_map.items()):
@@ -540,10 +596,19 @@ def list_mods(
                 "[dim]transitive[/dim]",
                 "-",
                 locked.version,
-                locked.source.value,
+                _format_locked_sources(locked),
             )
 
     console.print(table)
+
+
+def _format_locked_sources(pkg: LockedPackage) -> str:
+    alt_sources = sorted(
+        {ref.source.value for ref in pkg.alternate_refs if ref.source is not pkg.source}
+    )
+    if not alt_sources:
+        return pkg.source.value
+    return f"{pkg.source.value} (+{', '.join(alt_sources)})"
 
 
 def _print_install_summary(summary: InstallSummary) -> None:

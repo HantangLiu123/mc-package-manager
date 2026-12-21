@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
@@ -25,8 +26,6 @@ from mcpm.core.models import (
 )
 from mcpm.core.solver import DependencyResolver, ModVersion, VersionRange
 from mcpm.core.sources import PackageSource, SourceCapabilities, SourceRegistry
-
-SHA512 = "d" * 128
 
 
 def test_mod_version_parsing_and_ordering() -> None:
@@ -120,7 +119,9 @@ def _make_release(
                 filename=f"{pid}-{version_number}.jar",
                 url=f"https://example.com/{pid}-{version_number}.jar",
                 size=100,
-                hashes=FileHashes(sha512=SHA512),
+                hashes=FileHashes(
+                    sha512=hashlib.sha512(f"{pid}:{ver_id}".encode()).hexdigest()
+                ),
             )
         ],
         dependencies=deps or [],

@@ -156,3 +156,76 @@ def test_cli_init_add_install_frozen_update_and_list(
         assert "0.6.5" in res_update.output
         assert (project_dir / "mods" / "sodium-0.6.5.jar").read_bytes() == JAR_V2
         assert not (project_dir / "mods" / "sodium-0.6.0.jar").exists()
+
+
+def test_cli_add_direct_url_and_multisource_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mcpm.core.sources import CURSEFORGE_API_BASE, CurseForgeSource, DirectUrlSource
+
+    project_dir = tmp_path / "direct-pack"
+    project_dir.mkdir()
+    runner.invoke(cli_module.app, ["init", "--dir", str(project_dir), "--mc", "1.21.4"])
+
+    monkeypatch.setattr(
+        cli_module,
+        "create_registry",
+        lambda: SourceRegistry(
+            [ModrinthSource(), CurseForgeSource(api_key="k"), DirectUrlSource()]
+        ),
+    )
+
+    direct_url = "https://cdn.example.com/custom-mod-1.2.3.jar"
+    with respx.mock() as router:
+        router.head(direct_url).mock(
+            return_value=httpx.Response(200, headers={"Content-Length": "256", "ETag": '"v123"'})
+        )
+        router.get(f"{MODRINTH_API_BASE}/search").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "hits": [
+                        {
+                            "project_id": "AANobbMI",
+                            "slug": "sodium",
+                            "title": "Sodium",
+                            "description": "Fast renderer",
+                            "downloads": 1000,
+                        }
+                    ],
+                    "offset": 0,
+                    "limit": 10,
+                    "total_hits": 1,
+                },
+            )
+        )
+        router.get(f"{CURSEFORGE_API_BASE}/mods/search").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": 394468,
+                            "slug": "sodium",
+                            "name": "Sodium",
+                            "summary": "Fast renderer",
+                            "downloadCount": 2000,
+                        }
+                    ],
+                    "pagination": {"index": 0, "pageSize": 10, "totalCount": 1},
+                },
+            )
+        )
+
+        res_add = runner.invoke(
+            cli_module.app,
+            ["add", direct_url, "--dir", str(project_dir), "--no-install"],
+        )
+        assert res_add.exit_code == 0, res_add.output
+        assert "custom-mod" in (project_dir / "modlist.toml").read_text(encoding="utf-8")
+        assert (project_dir / "mods.lock").is_file()
+
+        res_search = runner.invoke(cli_module.app, ["search", "sodium"])
+        assert res_search.exit_code == 0, res_search.output
+        assert "modrinth, curseforge" in res_search.output
+

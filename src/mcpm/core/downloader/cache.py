@@ -8,6 +8,7 @@ import shutil
 import sys
 from pathlib import Path
 
+from mcpm.core.downloader.murmur2 import compute_curseforge_murmur2_file
 from mcpm.core.exceptions import HashMismatchError
 from mcpm.core.models.common import FileHashes
 
@@ -48,26 +49,27 @@ def hash_file(path: Path) -> FileHashes:
         sha512=h_sha512.hexdigest(),
         sha256=h_sha256.hexdigest(),
         sha1=h_sha1.hexdigest(),
+        murmur2=compute_curseforge_murmur2_file(path),
     )
 
 
 def verify_hashes(actual: FileHashes, expected: FileHashes, *, filename: str) -> None:
-    """Verify every cryptographic digest present in ``expected`` against ``actual``.
+    """Verify every digest present in ``expected`` against ``actual``.
 
     Raises:
         HashMismatchError: If any expected digest differs from the actual file digest.
     """
-    for alg in ("sha512", "sha256", "sha1"):
-        expected_val: str | None = getattr(expected, alg)
+    for alg in ("sha512", "sha256", "sha1", "murmur2"):
+        expected_val = getattr(expected, alg)
         if expected_val is None:
             continue
-        actual_val: str | None = getattr(actual, alg)
+        actual_val = getattr(actual, alg)
         if actual_val != expected_val:
             raise HashMismatchError(
                 filename,
                 algorithm=alg,
-                expected=expected_val,
-                actual=actual_val or "<missing>",
+                expected=str(expected_val),
+                actual=str(actual_val) if actual_val is not None else "<missing>",
             )
 
 

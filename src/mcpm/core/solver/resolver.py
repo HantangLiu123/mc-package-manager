@@ -10,6 +10,7 @@ from resolvelib import AbstractProvider, BaseReporter, ResolutionImpossible, Res
 from resolvelib import Resolver as ResolveLibResolver
 from resolvelib.resolvers.criterion import Criterion
 
+from mcpm.core.dedup import CrossPlatformDeduplicator
 from mcpm.core.events import EventKind, EventSink, NullEventSink, ProgressEvent
 from mcpm.core.exceptions import PackageNotFoundError, ResolutionError
 from mcpm.core.models.common import (
@@ -189,9 +190,11 @@ class DependencyResolver:
         registry: SourceRegistry,
         *,
         event_sink: EventSink | None = None,
+        deduplicate: bool = True,
     ) -> None:
         self._registry = registry
         self._events: EventSink = event_sink or NullEventSink()
+        self._deduplicate = deduplicate
 
     async def resolve(
         self,
@@ -275,6 +278,14 @@ class DependencyResolver:
             catalog=catalog,
             mapping=mapping,
         )
+
+        if self._deduplicate:
+            deduper = CrossPlatformDeduplicator(self._registry)
+            lockfile, dedup_warnings = await deduper.enrich_and_deduplicate(
+                lockfile,
+                source_priority=manifest.sources.order,
+            )
+            warnings.extend(dedup_warnings)
 
         await self._events.emit(
             ProgressEvent(
@@ -563,7 +574,18 @@ def _build_lockfile(
             name_by_id[canonical_id] = root_name
             used_names.add(root_name)
 
-    for canonical_id, candidate in sorted(mapping.items()):
+    priority_order = manifest.sources.order
+
+    def _source_rank(source: SourceType) -> int:
+        try:
+            return priority_order.index(source)
+        except ValueError:
+            return len(priority_order)
+
+    for canonical_id, candidate in sorted(
+        mapping.items(),
+        key=lambda item: (_source_rank(item[1].project.ref.source), item[0]),
+    ):
         if canonical_id in name_by_id:
             continue
         base_name = candidate.project.slug

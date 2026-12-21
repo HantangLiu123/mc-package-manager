@@ -13,6 +13,7 @@ from typing import Self
 import httpx
 
 from mcpm.core.downloader.cache import BlobCache, hash_file, verify_hashes
+from mcpm.core.downloader.murmur2 import compute_curseforge_murmur2_file
 from mcpm.core.events import EventKind, EventSink, NullEventSink, ProgressEvent
 from mcpm.core.exceptions import DownloadError, HashMismatchError
 from mcpm.core.models.common import FileHashes, InstallSide
@@ -238,8 +239,10 @@ class DownloadManager:
                         )
                     )
 
+        murmur2 = await asyncio.to_thread(compute_curseforge_murmur2_file, temp_path)
         return FileHashes(
             sha512=h_sha512.hexdigest(),
             sha256=h_sha256.hexdigest(),
             sha1=h_sha1.hexdigest(),
+            murmur2=murmur2,
         )
