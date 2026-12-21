@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
 
@@ -15,6 +16,7 @@ from mcpm.cli.events import RichEventSink
 from mcpm.core.dedup import deduplicate_search_results
 from mcpm.core.downloader import BlobCache, DownloadManager, InstallSummary
 from mcpm.core.exceptions import LockfileError, McpmError
+from mcpm.core.inspector import JarInspector, JarMetadata
 from mcpm.core.models import (
     InstallSide,
     InstanceConfig,
@@ -27,7 +29,7 @@ from mcpm.core.models import (
     SearchQuery,
     SourceType,
 )
-from mcpm.core.solver import DependencyResolver
+from mcpm.core.solver import DependencyResolver, InspectMode
 from mcpm.core.sources import (
     CurseForgeSource,
     DirectUrlSource,
@@ -57,6 +59,14 @@ console = Console()
 err_console = Console(stderr=True)
 
 
+class InspectOption(StrEnum):
+    """CLI choice for fallback ``.jar`` metadata inspection during resolution."""
+
+    AUTO = "auto"
+    ALWAYS = "always"
+    NEVER = "never"
+
+
 def create_registry() -> SourceRegistry:
     """Build the default multi-source ``SourceRegistry`` (overridable in tests)."""
     sources: list[PackageSource] = [ModrinthSource()]
@@ -75,6 +85,16 @@ def create_download_manager(
     """Build the default ``DownloadManager`` (overridable in tests)."""
     cache = BlobCache(cache_dir) if cache_dir is not None else BlobCache()
     return DownloadManager(cache=cache, event_sink=event_sink)
+
+
+def create_inspector(
+    *,
+    cache_dir: Path | None = None,
+    event_sink: RichEventSink | None = None,
+) -> JarInspector:
+    """Build the default ``JarInspector`` (overridable in tests)."""
+    cache = BlobCache(cache_dir) if cache_dir is not None else BlobCache()
+    return JarInspector(cache=cache, event_sink=event_sink)
 
 
 def _manifest_path(project_dir: Path) -> Path:
@@ -180,6 +200,10 @@ def add(
         Path | None,
         typer.Option("--mods-dir", help="Target mods/ directory (defaults to <dir>/mods)."),
     ] = None,
+    inspect: Annotated[
+        InspectOption,
+        typer.Option("--inspect", help="Fallback .jar inspection mode (auto, always, never)."),
+    ] = InspectOption.AUTO,
     verbose: Annotated[bool, typer.Option("--verbose", help="Show detailed progress.")] = False,
 ) -> None:
     """Add one or more mods to ``modlist.toml``, resolve dependencies, and install."""
@@ -195,6 +219,7 @@ def add(
                 no_lock=no_lock,
                 no_install=no_install,
                 mods_dir=mods_dir,
+                inspect_mode=inspect.value,
                 verbose=verbose,
             )
         )
@@ -214,6 +239,7 @@ async def _add_async(
     no_lock: bool,
     no_install: bool,
     mods_dir: Path | None,
+    inspect_mode: InspectMode,
     verbose: bool,
 ) -> None:
     manifest_file = _manifest_path(project_dir)
@@ -268,8 +294,14 @@ async def _add_async(
         if no_lock:
             return
 
-        resolver = DependencyResolver(registry, event_sink=sink)
-        resolution = await resolver.resolve(manifest)
+        async with create_inspector(event_sink=sink) as inspector:
+            resolver = DependencyResolver(
+                registry,
+                event_sink=sink,
+                inspector=inspector,
+                inspect_mode=inspect_mode,
+            )
+            resolution = await resolver.resolve(manifest)
         for warning in resolution.warnings:
             console.print(f"[yellow]Warning:[/yellow] {warning}")
         save_lockfile(resolution.lockfile, lock_file)
@@ -310,6 +342,10 @@ def install(
         bool,
         typer.Option("--sync/--no-sync", help="Remove stale .jar files not in mods.lock."),
     ] = True,
+    inspect: Annotated[
+        InspectOption,
+        typer.Option("--inspect", help="Fallback .jar inspection mode (auto, always, never)."),
+    ] = InspectOption.AUTO,
     verbose: Annotated[bool, typer.Option("--verbose", help="Show detailed progress.")] = False,
 ) -> None:
     """Install verified mods from ``mods.lock`` (resolving first if needed)."""
@@ -322,6 +358,7 @@ def install(
                 frozen=frozen,
                 force_resolve=resolve,
                 sync=sync,
+                inspect_mode=inspect.value,
                 verbose=verbose,
             )
         )
@@ -338,6 +375,7 @@ async def _install_async(
     frozen: bool,
     force_resolve: bool,
     sync: bool,
+    inspect_mode: InspectMode,
     verbose: bool,
 ) -> None:
     manifest_file = _manifest_path(project_dir)
@@ -361,8 +399,16 @@ async def _install_async(
             )
             raise LockfileError(f"Frozen install aborted: {reason}")
 
-        async with create_registry() as registry:
-            resolver = DependencyResolver(registry, event_sink=sink)
+        async with (
+            create_registry() as registry,
+            create_inspector(event_sink=sink) as inspector,
+        ):
+            resolver = DependencyResolver(
+                registry,
+                event_sink=sink,
+                inspector=inspector,
+                inspect_mode=inspect_mode,
+            )
             resolution = await resolver.resolve(manifest, existing_lockfile=lockfile)
             for warning in resolution.warnings:
                 console.print(f"[yellow]Warning:[/yellow] {warning}")
@@ -404,6 +450,10 @@ def update(
         bool,
         typer.Option("--sync/--no-sync", help="Remove stale .jar files not in mods.lock."),
     ] = True,
+    inspect: Annotated[
+        InspectOption,
+        typer.Option("--inspect", help="Fallback .jar inspection mode (auto, always, never)."),
+    ] = InspectOption.AUTO,
     verbose: Annotated[bool, typer.Option("--verbose", help="Show detailed progress.")] = False,
 ) -> None:
     """Re-resolve latest compatible versions within ``modlist.toml`` constraints."""
@@ -415,6 +465,7 @@ def update(
                 mods_dir=mods_dir,
                 no_install=no_install,
                 sync=sync,
+                inspect_mode=inspect.value,
                 verbose=verbose,
             )
         )
@@ -430,6 +481,7 @@ async def _update_async(
     mods_dir: Path | None,
     no_install: bool,
     sync: bool,
+    inspect_mode: InspectMode,
     verbose: bool,
 ) -> None:
     manifest_file = _manifest_path(project_dir)
@@ -440,8 +492,16 @@ async def _update_async(
     old_lock = load_lockfile(lock_file) if lock_file.exists() else None
     upgrade_targets = set(mods) if mods else None
 
-    async with create_registry() as registry:
-        resolver = DependencyResolver(registry, event_sink=sink)
+    async with (
+        create_registry() as registry,
+        create_inspector(event_sink=sink) as inspector,
+    ):
+        resolver = DependencyResolver(
+            registry,
+            event_sink=sink,
+            inspector=inspector,
+            inspect_mode=inspect_mode,
+        )
         resolution = await resolver.resolve(
             manifest,
             existing_lockfile=old_lock,
@@ -600,6 +660,121 @@ def list_mods(
             )
 
     console.print(table)
+
+
+@app.command()
+def inspect(
+    target: Annotated[
+        str,
+        typer.Argument(
+            help="Local .jar path, remote HTTP(S) .jar URL, or '<source>:<slug>' coordinate."
+        ),
+    ],
+    mc: Annotated[
+        str | None,
+        typer.Option("--mc", "-m", help="Minecraft version (when inspecting a provider slug)."),
+    ] = None,
+    loader: Annotated[
+        ModLoader | None,
+        typer.Option("--loader", "-l", help="Mod loader (when inspecting a provider slug)."),
+    ] = None,
+    verbose: Annotated[bool, typer.Option("--verbose", help="Show detailed progress.")] = False,
+) -> None:
+    """Inspect a local or remote ``.jar`` to display loader manifests, deps, and Jar-in-Jar info."""
+    try:
+        asyncio.run(_inspect_async(target=target, mc=mc, loader=loader, verbose=verbose))
+    except McpmError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+
+async def _inspect_async(
+    *,
+    target: str,
+    mc: str | None,
+    loader: ModLoader | None,
+    verbose: bool,
+) -> None:
+    sink = RichEventSink(console, verbose=verbose)
+    local_path = Path(target)
+    async with create_inspector(event_sink=sink) as inspector:
+        if local_path.is_file():
+            meta = await inspector.inspect_local(local_path)
+            label = local_path.name
+        elif target.startswith(("http://", "https://")):
+            meta = await inspector.inspect_url(target)
+            label = target
+        else:
+            async with create_registry() as registry:
+                preferred: SourceType | None = None
+                identifier = target
+                if ":" in target:
+                    ref = ProviderRef.parse(target)
+                    preferred = ref.source
+                    identifier = ref.project_id
+                project = await registry.resolve_project_with_fallback(
+                    identifier, preferred=preferred
+                )
+                source = registry.get(project.ref.source)
+                releases = await source.get_releases(
+                    project.ref.project_id,
+                    game_version=mc,
+                    loader=loader,
+                )
+                if not releases or releases[0].primary_file is None:
+                    raise McpmError(f"No downloadable release found for {target!r}")
+                primary = releases[0].primary_file
+                meta = await inspector.inspect_url(
+                    str(primary.url),
+                    hashes=primary.hashes,
+                    known_size=primary.size or None,
+                )
+                label = f"{project.name} ({releases[0].version_number})"
+
+    _print_jar_metadata(label, meta)
+
+
+def _print_jar_metadata(label: str, meta: JarMetadata) -> None:
+    summary = Table(title=f"JAR Metadata: {label}")
+    summary.add_column("Field", style="cyan")
+    summary.add_column("Value")
+    summary.add_row("Manifests", ", ".join(meta.raw_manifest_files) or "-")
+    summary.add_row("Loader", meta.loader.value if meta.loader else "-")
+    summary.add_row("Mod IDs", ", ".join(meta.mod_ids) or "-")
+    if meta.provides:
+        summary.add_row("Provides", ", ".join(meta.provides))
+    summary.add_row("Version", meta.version or "-")
+    if meta.minecraft_constraint:
+        summary.add_row("Minecraft Constraint", meta.minecraft_constraint)
+    if meta.loader_constraint:
+        summary.add_row("Loader Constraint", meta.loader_constraint)
+    summary.add_row(
+        "Environment",
+        f"client={meta.environment.client.value}, server={meta.environment.server.value}",
+    )
+    console.print(summary)
+
+    if meta.dependencies:
+        dep_table = Table(title="Declared Dependencies")
+        dep_table.add_column("Mod ID", style="bold")
+        dep_table.add_column("Kind")
+        dep_table.add_column("Version Range", style="green")
+        for dep in meta.dependencies:
+            dep_table.add_row(
+                dep.mod_id or "-",
+                dep.kind.value,
+                dep.version_range or "*",
+            )
+        console.print(dep_table)
+
+    if meta.embedded_mods:
+        emb_table = Table(title="Embedded Jar-in-Jar Libraries")
+        emb_table.add_column("Mod ID", style="bold")
+        emb_table.add_column("Version", style="green")
+        emb_table.add_column("File")
+        for emb in meta.embedded_mods:
+            emb_table.add_row(emb.mod_id, emb.version or "-", emb.filename or "-")
+        console.print(emb_table)
 
 
 def _format_locked_sources(pkg: LockedPackage) -> str:

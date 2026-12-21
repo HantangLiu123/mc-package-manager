@@ -23,6 +23,8 @@ class RichEventSink:
             self._console.print(f"[green]✓[/green] {event.message}")
         elif self._verbose and event.kind in (
             EventKind.RESOLVE_PACKAGE,
+            EventKind.INSPECT_STARTED,
+            EventKind.INSPECT_FINISHED,
             EventKind.INFO,
         ):
             self._console.print(f"  [dim]{event.message}[/dim]")

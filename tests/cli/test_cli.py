@@ -176,10 +176,22 @@ def test_cli_add_direct_url_and_multisource_search(
     )
 
     direct_url = "https://cdn.example.com/custom-mod-1.2.3.jar"
+    import io
+    import json
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("fabric.mod.json", json.dumps({"id": "custom-mod", "version": "1.2.3"}))
+    direct_jar = buf.getvalue()
+
     with respx.mock() as router:
         router.head(direct_url).mock(
-            return_value=httpx.Response(200, headers={"Content-Length": "256", "ETag": '"v123"'})
+            return_value=httpx.Response(
+                200, headers={"Content-Length": str(len(direct_jar)), "ETag": '"v123"'}
+            )
         )
+        router.get(direct_url).mock(return_value=httpx.Response(200, content=direct_jar))
         router.get(f"{MODRINTH_API_BASE}/search").mock(
             return_value=httpx.Response(
                 200,
@@ -228,4 +240,30 @@ def test_cli_add_direct_url_and_multisource_search(
         res_search = runner.invoke(cli_module.app, ["search", "sodium"])
         assert res_search.exit_code == 0, res_search.output
         assert "modrinth, curseforge" in res_search.output
+
+
+def test_cli_inspect_local_jar(tmp_path: Path) -> None:
+    import json
+    import zipfile
+
+    jar_path = tmp_path / "sample-mod-1.0.0.jar"
+    with zipfile.ZipFile(jar_path, "w") as zf:
+        zf.writestr(
+            "fabric.mod.json",
+            json.dumps(
+                {
+                    "id": "sample-mod",
+                    "version": "1.0.0",
+                    "environment": "client",
+                    "depends": {"fabric-api": ">=0.110.0"},
+                }
+            ),
+        )
+
+    res = runner.invoke(cli_module.app, ["inspect", str(jar_path)])
+    assert res.exit_code == 0, res.output
+    assert "sample-mod" in res.output
+    assert "fabric-api" in res.output
+    assert ">=0.110.0" in res.output
+
 

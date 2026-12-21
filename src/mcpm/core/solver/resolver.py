@@ -1,10 +1,11 @@
-"""Dependency graph hydration and ``resolvelib``-backed constraint solver."""
+"""Dependency graph hydration, JAR inspection enrichment, and ``resolvelib`` solver."""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Literal
 
 from resolvelib import AbstractProvider, BaseReporter, ResolutionImpossible, ResolutionTooDeep
 from resolvelib import Resolver as ResolveLibResolver
@@ -12,7 +13,8 @@ from resolvelib.resolvers.criterion import Criterion
 
 from mcpm.core.dedup import CrossPlatformDeduplicator
 from mcpm.core.events import EventKind, EventSink, NullEventSink, ProgressEvent
-from mcpm.core.exceptions import PackageNotFoundError, ResolutionError
+from mcpm.core.exceptions import InspectionError, PackageNotFoundError, ResolutionError, SourceError
+from mcpm.core.inspector import JarInspector, JarMetadata
 from mcpm.core.models.common import (
     DependencyKind,
     EnvironmentSupport,
@@ -23,12 +25,15 @@ from mcpm.core.models.common import (
 )
 from mcpm.core.models.lockfile import LockedDependency, LockedPackage, Lockfile
 from mcpm.core.models.manifest import ModEntry, ModManifest
-from mcpm.core.models.package import PackageProject, PackageRelease
+from mcpm.core.models.package import PackageProject, PackageRelease, SearchQuery
 from mcpm.core.solver.versions import ModVersion, VersionRange
 from mcpm.core.sources.registry import SourceRegistry
 from mcpm.core.storage import compute_manifest_hash
 
+InspectMode = Literal["auto", "always", "never"]
+
 _MAX_INCOMPATIBILITY_RETRIES = 16
+_MAX_INSPECT_RELEASES_PER_PROJECT = 3
 
 
 @dataclass(frozen=True)
@@ -62,11 +67,37 @@ class ResolutionResult:
 
 @dataclass
 class _HydratedCatalog:
-    """In-memory snapshot of projects and compatible releases fetched asynchronously."""
+    """In-memory snapshot of projects, releases, JAR metadata, and mod_id indexes."""
 
     projects: dict[str, PackageProject] = field(default_factory=dict)
     releases: dict[str, list[PackageRelease]] = field(default_factory=dict)
     root_names_by_id: dict[str, str] = field(default_factory=dict)
+    jar_metadata: dict[str, JarMetadata] = field(default_factory=dict)
+    mod_id_index: dict[str, str] = field(default_factory=dict)
+
+    def register_project_aliases(
+        self,
+        canonical_id: str,
+        project: PackageProject,
+        releases: Sequence[PackageRelease] = (),
+    ) -> None:
+        self.mod_id_index.setdefault(project.slug.lower(), canonical_id)
+        normalized_slug = project.slug.lower().replace("-", "_")
+        self.mod_id_index.setdefault(normalized_slug, canonical_id)
+        for release in releases:
+            for mid in (*release.mod_ids, *release.provides):
+                key = mid.lower()
+                self.mod_id_index.setdefault(key, canonical_id)
+                self.mod_id_index.setdefault(key.replace("-", "_"), canonical_id)
+                self.mod_id_index.setdefault(key.replace("_", "-"), canonical_id)
+
+    def lookup_mod_id(self, mod_id: str) -> str | None:
+        lower = mod_id.lower()
+        return (
+            self.mod_id_index.get(lower)
+            or self.mod_id_index.get(lower.replace("_", "-"))
+            or self.mod_id_index.get(lower.replace("-", "_"))
+        )
 
 
 class _ModResolutionProvider(AbstractProvider[ModRequirement, ModCandidate, str]):
@@ -149,6 +180,16 @@ class _ModResolutionProvider(AbstractProvider[ModRequirement, ModCandidate, str]
         release = candidate.release
         if not release.supports(game_version=self._game_version, loader=self._loader):
             return False
+
+        # Enforce actual Minecraft version constraint discovered inside the JAR manifest.
+        jar_meta = self._catalog.jar_metadata.get(release.ref.release_key)
+        if (
+            jar_meta is not None
+            and jar_meta.minecraft_constraint
+            and not self._get_range(jar_meta.minecraft_constraint).contains(self._game_version)
+        ):
+            return False
+
         if requirement.pinned_version_id is not None:
             return release.ref.version_id == requirement.pinned_version_id
         if release.channel not in requirement.channels:
@@ -156,25 +197,46 @@ class _ModResolutionProvider(AbstractProvider[ModRequirement, ModCandidate, str]
         return self._get_range(requirement.version_range).contains(release.version_number)
 
     def get_dependencies(self, candidate: ModCandidate) -> Iterable[ModRequirement]:
-        embedded_ids = {emb.mod_id for emb in candidate.release.embedded_mods}
+        self_satisfied = {mid.lower() for mid in candidate.release.satisfied_mod_ids()}
         deps: list[ModRequirement] = []
+        seen_keys: set[tuple[str, str, str | None]] = set()
+
         for dep in candidate.release.dependencies:
             if dep.kind is not DependencyKind.REQUIRED:
                 continue
-            if dep.mod_id and dep.mod_id in embedded_ids:
+            if dep.mod_id and dep.mod_id.lower() in self_satisfied:
+                # Already satisfied by this release itself or an embedded Jar-in-Jar!
                 continue
-            if dep.project_ref is None:
-                # Phase 3 JAR-metadata dependencies (mod_id only) will be resolved via mod_id index.
+
+            dep_id: str | None = None
+            pinned_version_id: str | None = None
+            if dep.project_ref is not None:
+                dep_id = dep.project_ref.canonical_key
+                pinned_version_id = dep.project_ref.version_id
+            elif dep.mod_id is not None:
+                dep_id = self._catalog.lookup_mod_id(dep.mod_id)
+
+            if dep_id is None or dep_id == candidate.identifier:
                 continue
-            dep_id = dep.project_ref.canonical_key
+
+            version_range = dep.version_range or "*"
+            dedup_key = (dep_id, version_range, pinned_version_id)
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+
             dep_project = self._catalog.projects.get(dep_id)
-            display_name = dep_project.slug if dep_project else dep.project_ref.project_id
+            display_name = (
+                dep_project.slug
+                if dep_project
+                else (dep.mod_id or (dep.project_ref.project_id if dep.project_ref else dep_id))
+            )
             deps.append(
                 ModRequirement(
                     identifier=dep_id,
                     display_name=display_name,
-                    version_range=dep.version_range or "*",
-                    pinned_version_id=dep.project_ref.version_id,
+                    version_range=version_range,
+                    pinned_version_id=pinned_version_id,
                     channels=self._default_channels,
                     explicit=False,
                 )
@@ -191,10 +253,14 @@ class DependencyResolver:
         *,
         event_sink: EventSink | None = None,
         deduplicate: bool = True,
+        inspector: JarInspector | None = None,
+        inspect_mode: InspectMode = "auto",
     ) -> None:
         self._registry = registry
         self._events: EventSink = event_sink or NullEventSink()
         self._deduplicate = deduplicate
+        self._inspector = inspector
+        self._inspect_mode: InspectMode = inspect_mode
 
     async def resolve(
         self,
@@ -203,15 +269,7 @@ class DependencyResolver:
         existing_lockfile: Lockfile | None = None,
         upgrade_mods: set[str] | None = None,
     ) -> ResolutionResult:
-        """Resolve all active mods and transitive dependencies for ``manifest``.
-
-        Args:
-            manifest: Parsed ``modlist.toml``.
-            existing_lockfile: Optional prior lockfile; when provided, non-upgraded
-                pinned mods keep their locked versions if still compatible.
-            upgrade_mods: Optional set of mod names to explicitly upgrade (``None``
-                means fresh resolution of all mods).
-        """
+        """Resolve all active mods and transitive dependencies for ``manifest``."""
         active_mods = manifest.active_mods()
         await self._events.emit(
             ProgressEvent(
@@ -250,7 +308,6 @@ class DependencyResolver:
             upgrade_mods=upgrade_mods,
         )
 
-        # Apply manifest overrides as additional root constraints when targeting known packages.
         for override_key, constraint in manifest.overrides.items():
             matched_id = _find_identifier_for_override(override_key, catalog)
             if matched_id is not None:
@@ -310,8 +367,8 @@ class DependencyResolver:
         root_requirements: list[ModRequirement] = []
         default_channels = tuple(manifest.sources.allow_channels) or (ReleaseChannel.RELEASE,)
         locked_by_name = existing_lockfile.by_name() if existing_lockfile else {}
+        unresolved_mod_ids: set[str] = set()
 
-        # Wave 0: resolve all explicit root projects concurrently.
         async def _resolve_root(
             mod_name: str, entry: ModEntry
         ) -> tuple[str, ModEntry, PackageProject]:
@@ -342,6 +399,7 @@ class DependencyResolver:
             canonical_id = project.ref.canonical_key
             catalog.projects[canonical_id] = project
             catalog.root_names_by_id[canonical_id] = mod_name
+            catalog.register_project_aliases(canonical_id, project)
             frontier.append(project)
 
             channels = (entry.channel,) if entry.channel is not None else default_channels
@@ -366,7 +424,8 @@ class DependencyResolver:
                 )
             )
 
-        # Iterative BFS waves: fetch releases and discover transitive REQUIRED dependencies.
+        # Iterative BFS waves: fetch releases, optionally run fallback JAR inspection,
+        # and discover transitive REQUIRED dependencies (by project_ref or runtime mod_id).
         while frontier:
             wave_projects = [
                 proj for proj in frontier if proj.ref.canonical_key not in catalog.releases
@@ -376,55 +435,183 @@ class DependencyResolver:
 
             async def _fetch_releases(
                 proj: PackageProject,
-            ) -> tuple[str, list[PackageRelease]]:
+            ) -> tuple[PackageProject, list[PackageRelease]]:
                 source = self._registry.get(proj.ref.source)
                 releases = await source.get_releases(
                     proj.ref.project_id,
                     game_version=manifest.instance.minecraft_version,
                     loader=manifest.instance.loader,
                 )
-                return proj.ref.canonical_key, releases
+                return proj, releases
 
             release_batches = await asyncio.gather(*(_fetch_releases(p) for p in wave_projects))
 
             discovered_by_source: dict[SourceType, set[str]] = {}
-            for canonical_id, releases in release_batches:
-                catalog.releases[canonical_id] = releases
-                for release in releases:
+            discovered_mod_ids: set[str] = set()
+
+            for proj, releases in release_batches:
+                canonical_id = proj.ref.canonical_key
+                enriched_releases, inspect_warnings = await self._maybe_inspect_releases(
+                    proj, releases, catalog
+                )
+                warnings.extend(inspect_warnings)
+                catalog.releases[canonical_id] = enriched_releases
+                catalog.register_project_aliases(canonical_id, proj, enriched_releases)
+
+                for release in enriched_releases:
+                    self_satisfied = {mid.lower() for mid in release.satisfied_mod_ids()}
                     for dep in release.dependencies:
-                        if dep.kind is not DependencyKind.REQUIRED or dep.project_ref is None:
+                        if dep.kind is not DependencyKind.REQUIRED:
                             continue
-                        dep_key = dep.project_ref.canonical_key
-                        if dep_key not in catalog.projects:
-                            discovered_by_source.setdefault(dep.project_ref.source, set()).add(
-                                dep.project_ref.project_id
-                            )
+                        if dep.project_ref is not None:
+                            dep_key = dep.project_ref.canonical_key
+                            if dep_key not in catalog.projects:
+                                discovered_by_source.setdefault(dep.project_ref.source, set()).add(
+                                    dep.project_ref.project_id
+                                )
+                        elif dep.mod_id is not None:
+                            dep_mid = dep.mod_id.lower()
+                            if (
+                                dep_mid not in self_satisfied
+                                and catalog.lookup_mod_id(dep_mid) is None
+                                and dep_mid not in unresolved_mod_ids
+                            ):
+                                discovered_mod_ids.add(dep.mod_id)
 
             next_frontier: list[PackageProject] = []
+
+            # 1. Batch-fetch platform API project_ref dependencies.
             for source_type, project_ids in discovered_by_source.items():
                 source = self._registry.get(source_type)
                 fetched = await source.get_projects_batch(sorted(project_ids))
                 for pid in sorted(project_ids):
-                    proj = fetched.get(pid)
-                    if proj is None:
+                    fetched_proj = fetched.get(pid)
+                    if fetched_proj is None:
                         warnings.append(
                             f"Dependency {source_type.value}:{pid} could not be fetched from source"
                         )
                         continue
-                    dep_key = proj.ref.canonical_key
+                    dep_key = fetched_proj.ref.canonical_key
                     if dep_key not in catalog.projects:
-                        catalog.projects[dep_key] = proj
-                        next_frontier.append(proj)
+                        catalog.projects[dep_key] = fetched_proj
+                        catalog.register_project_aliases(dep_key, fetched_proj)
+                        next_frontier.append(fetched_proj)
                         await self._events.emit(
                             ProgressEvent(
                                 kind=EventKind.RESOLVE_PACKAGE,
-                                message=f"Discovered dependency {proj.name}",
-                                package=proj.slug,
+                                message=f"Discovered dependency {fetched_proj.name}",
+                                package=fetched_proj.slug,
                             )
                         )
+
+            # 2. Resolve JAR-discovered mod_id dependencies that aren't already satisfied.
+            for mod_id in sorted(discovered_mod_ids):
+                if catalog.lookup_mod_id(mod_id) is not None:
+                    continue
+                resolved_proj = await self._resolve_mod_id(mod_id, manifest)
+                if resolved_proj is None:
+                    unresolved_mod_ids.add(mod_id.lower())
+                    warnings.append(
+                        f"Could not resolve JAR dependency mod_id {mod_id!r} "
+                        "from configured sources"
+                    )
+                    continue
+                dep_key = resolved_proj.ref.canonical_key
+                catalog.mod_id_index[mod_id.lower()] = dep_key
+                if dep_key not in catalog.projects:
+                    catalog.projects[dep_key] = resolved_proj
+                    catalog.register_project_aliases(dep_key, resolved_proj)
+                    next_frontier.append(resolved_proj)
+                    await self._events.emit(
+                        ProgressEvent(
+                            kind=EventKind.RESOLVE_PACKAGE,
+                            message=f"Discovered JAR dependency {resolved_proj.name} ({mod_id})",
+                            package=resolved_proj.slug,
+                        )
+                    )
+
             frontier = next_frontier
 
         return catalog, root_requirements, warnings
+
+    async def _maybe_inspect_releases(
+        self,
+        project: PackageProject,
+        releases: list[PackageRelease],
+        catalog: _HydratedCatalog,
+    ) -> tuple[list[PackageRelease], list[str]]:
+        if self._inspector is None or self._inspect_mode == "never" or not releases:
+            return releases, []
+
+        source = self._registry.get(project.ref.source)
+        warnings: list[str] = []
+        updated = list(releases)
+        inspected_count = 0
+
+        for idx, release in enumerate(releases):
+            if inspected_count >= _MAX_INSPECT_RELEASES_PER_PROJECT:
+                break
+            if release.primary_file is None or release.metadata_inspected:
+                continue
+
+            should_inspect = self._inspect_mode == "always" or (
+                not source.capabilities.dependency_metadata
+                or (not release.dependencies and not release.mod_ids)
+            )
+            if not should_inspect:
+                continue
+
+            inspected_count += 1
+            try:
+                enriched, jar_meta = await self._inspector.enrich_release(release)
+                updated[idx] = enriched
+                if jar_meta is not None:
+                    catalog.jar_metadata[enriched.ref.release_key] = jar_meta
+            except InspectionError as exc:
+                warnings.append(
+                    f"JAR inspection failed for {project.slug} {release.version_number}: {exc}"
+                )
+
+        return updated, warnings
+
+    async def _resolve_mod_id(
+        self, mod_id: str, manifest: ModManifest
+    ) -> PackageProject | None:
+        """Map a runtime ``mod_id`` (from a JAR manifest) to a provider ``PackageProject``."""
+        candidates_to_try = list(
+            dict.fromkeys([mod_id, mod_id.replace("_", "-"), mod_id.replace("-", "_")])
+        )
+        for ident in candidates_to_try:
+            try:
+                return await self._registry.resolve_project_with_fallback(
+                    ident, priority=manifest.sources.order
+                )
+            except PackageNotFoundError:
+                continue
+            except SourceError:
+                continue
+
+        # Fallback: search capable providers and match normalized slug.
+        norm_target = "".join(ch for ch in mod_id.lower() if ch.isalnum())
+        try:
+            search_results = await self._registry.search_all(
+                SearchQuery(
+                    query=mod_id,
+                    game_version=manifest.instance.minecraft_version,
+                    loader=manifest.instance.loader,
+                    limit=5,
+                ),
+                sources=manifest.sources.order,
+            )
+        except SourceError:
+            return None
+
+        for result in search_results:
+            for hit in result.hits:
+                norm_slug = "".join(ch for ch in hit.slug.lower() if ch.isalnum())
+                if norm_slug == norm_target:
+                    return hit
+        return None
 
     def _run_solver(
         self,
@@ -474,9 +661,21 @@ class DependencyResolver:
                 f"{left_cand.project.slug} ({left_cand.release.version_number}) is incompatible "
                 f"with {right_cand.project.slug} ({right_cand.release.version_number})"
             )
-            # Block the conflicting version of the declaring package so resolvelib can backtrack
-            # to another version (if one exists without that incompatibility).
-            blocked.add((left_cand.identifier, left_cand.release.ref.version_id or ""))
+            left_key = (left_cand.identifier, left_cand.release.ref.version_id or "")
+            right_key = (right_cand.identifier, right_cand.release.ref.version_id or "")
+
+            # Prefer backtracking the declaring package first; if it has no other
+            # unblocked releases, try backtracking the conflicting target instead.
+            left_alternatives = [
+                r
+                for r in catalog.releases.get(left_cand.identifier, ())
+                if (left_cand.identifier, r.ref.version_id or "") not in blocked
+                and (left_cand.identifier, r.ref.version_id or "") != left_key
+            ]
+            if left_alternatives:
+                blocked.add(left_key)
+            else:
+                blocked.add(right_key)
 
         raise ResolutionError(
             f"Could not resolve mod incompatibilities: {last_conflict or 'unknown conflict'}",
@@ -487,20 +686,41 @@ class DependencyResolver:
 def _find_incompatibility(
     mapping: Mapping[str, ModCandidate],
 ) -> tuple[ModCandidate, ModCandidate] | None:
-    """Detect if any selected candidate declares an ``INCOMPATIBLE`` edge to another."""
+    """Detect if any selected candidate declares an ``INCOMPATIBLE`` edge to another.
+
+    Supports both platform ``project_ref`` incompatibilities and JAR-metadata
+    ``mod_id`` + ``version_range`` incompatibilities (e.g. Fabric ``breaks``).
+    """
+    candidates_by_mod_id: dict[str, list[ModCandidate]] = {}
+    for cand in mapping.values():
+        keys = {cand.project.slug.lower(), *(m.lower() for m in cand.release.satisfied_mod_ids())}
+        for key in keys:
+            candidates_by_mod_id.setdefault(key, []).append(cand)
+
     for candidate in mapping.values():
         for dep in candidate.release.dependencies:
-            if dep.kind is not DependencyKind.INCOMPATIBLE or dep.project_ref is None:
+            if dep.kind is not DependencyKind.INCOMPATIBLE:
                 continue
-            other = mapping.get(dep.project_ref.canonical_key)
-            if other is None:
-                continue
-            if (
-                dep.project_ref.version_id is not None
-                and other.release.ref.version_id != dep.project_ref.version_id
-            ):
-                continue
-            return candidate, other
+
+            targets: list[ModCandidate] = []
+            if dep.project_ref is not None:
+                other = mapping.get(dep.project_ref.canonical_key)
+                if other is not None and (
+                    dep.project_ref.version_id is None
+                    or other.release.ref.version_id == dep.project_ref.version_id
+                ):
+                    targets.append(other)
+            elif dep.mod_id is not None:
+                targets.extend(candidates_by_mod_id.get(dep.mod_id.lower(), ()))
+
+            for other in targets:
+                if other.identifier == candidate.identifier:
+                    continue
+                if dep.version_range and not VersionRange.parse(dep.version_range).contains(
+                    other.release.version_number
+                ):
+                    continue
+                return candidate, other
     return None
 
 
@@ -510,6 +730,9 @@ def _find_identifier_for_override(override_key: str, catalog: _HydratedCatalog) 
     for canonical_id, root_name in catalog.root_names_by_id.items():
         if root_name == override_key:
             return canonical_id
+    by_mod_id = catalog.lookup_mod_id(override_key)
+    if by_mod_id is not None:
+        return by_mod_id
     for canonical_id, project in catalog.projects.items():
         if project.slug == override_key or project.ref.project_id == override_key:
             return canonical_id
@@ -565,7 +788,6 @@ def _build_lockfile(
     catalog: _HydratedCatalog,
     mapping: Mapping[str, ModCandidate],
 ) -> Lockfile:
-    # Assign deterministic unique canonical names (manifest key for roots, slug for deps).
     name_by_id: dict[str, str] = {}
     used_names: set[str] = set()
 
@@ -608,9 +830,15 @@ def _build_lockfile(
         locked_deps: list[LockedDependency] = []
         seen_deps: set[tuple[str, DependencyKind]] = set()
         for dep in release.dependencies:
-            if dep.project_ref is None:
+            dep_canonical: str | None = None
+            if dep.project_ref is not None:
+                dep_canonical = dep.project_ref.canonical_key
+            elif dep.mod_id is not None:
+                dep_canonical = catalog.lookup_mod_id(dep.mod_id)
+
+            if dep_canonical is None or dep_canonical == canonical_id:
                 continue
-            dep_name = name_by_id.get(dep.project_ref.canonical_key)
+            dep_name = name_by_id.get(dep_canonical)
             if dep_name is None:
                 continue
             dep_key = (dep_name, dep.kind)
@@ -649,10 +877,10 @@ def _build_lockfile(
     return lockfile.canonicalized()
 
 
-# Re-export Criterion only for typing clarity if needed externally
 __all__ = [
     "Criterion",
     "DependencyResolver",
+    "InspectMode",
     "ModCandidate",
     "ModRequirement",
     "ResolutionResult",
