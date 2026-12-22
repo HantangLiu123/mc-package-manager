@@ -24,6 +24,9 @@ class EventKind(StrEnum):
     DOWNLOAD_STARTED = "download.started"
     DOWNLOAD_PROGRESS = "download.progress"
     DOWNLOAD_FINISHED = "download.finished"
+    LOADER_STARTED = "loader.started"
+    LOADER_PROGRESS = "loader.progress"
+    LOADER_FINISHED = "loader.finished"
     WARNING = "warning"
     INFO = "info"
 

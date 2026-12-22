@@ -13,7 +13,13 @@ from mcpm.core.models.common import (
     SideRequirement,
     SourceType,
 )
-from mcpm.core.models.lockfile import LockedDependency, LockedPackage, Lockfile
+from mcpm.core.models.lockfile import (
+    LoaderArtifactKind,
+    LockedDependency,
+    LockedLoader,
+    LockedPackage,
+    Lockfile,
+)
 from mcpm.core.models.manifest import (
     InstanceConfig,
     ModEntry,
@@ -40,7 +46,9 @@ __all__ = [
     "HashAlgorithm",
     "InstallSide",
     "InstanceConfig",
+    "LoaderArtifactKind",
     "LockedDependency",
+    "LockedLoader",
     "LockedPackage",
     "Lockfile",
     "MetadataOrigin",

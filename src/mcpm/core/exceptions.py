@@ -83,6 +83,14 @@ class DownloadError(McpmError):
     """Raised when downloading a mod artifact fails across all fallback URLs."""
 
 
+class LoaderError(McpmError):
+    """Raised when resolving, downloading, or installing a mod loader fails."""
+
+
+class JavaNotFoundError(LoaderError):
+    """Raised when an installer or runtime requires a Java executable that could not be found."""
+
+
 class HashMismatchError(DownloadError):
     """Raised when a downloaded or cached file fails cryptographic verification."""
 

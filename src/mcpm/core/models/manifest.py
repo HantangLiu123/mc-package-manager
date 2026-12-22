@@ -26,6 +26,13 @@ class InstanceConfig(BaseModel):
         description="Pinned mod loader version; None resolves the recommended loader version.",
     )
     side: InstallSide = InstallSide.CLIENT
+    manage_loader: bool = Field(
+        default=True,
+        description=(
+            "Whether mcpm manages and installs the mod loader alongside mods. "
+            "Set to false when using an external launcher (e.g. Prism) for loader setup."
+        ),
+    )
 
 
 class SourcePriorityConfig(BaseModel):

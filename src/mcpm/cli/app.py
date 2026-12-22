@@ -17,9 +17,16 @@ from mcpm.core.dedup import deduplicate_search_results
 from mcpm.core.downloader import BlobCache, DownloadManager, InstallSummary
 from mcpm.core.exceptions import LockfileError, McpmError
 from mcpm.core.inspector import JarInspector, JarMetadata
+from mcpm.core.loaders import (
+    LoaderArtifact,
+    LoaderInstaller,
+    LoaderRegistry,
+    create_default_loader_registry,
+)
 from mcpm.core.models import (
     InstallSide,
     InstanceConfig,
+    LockedLoader,
     LockedPackage,
     Lockfile,
     ModEntry,
@@ -54,6 +61,12 @@ app = typer.Typer(
     help="Modern cross-platform Minecraft Mod Package Manager & Launcher.",
     no_args_is_help=True,
 )
+loader_app = typer.Typer(
+    name="loader",
+    help="Discover, download, and install Minecraft mod loaders (Fabric, NeoForge, Forge, Quilt).",
+    no_args_is_help=True,
+)
+app.add_typer(loader_app, name="loader")
 
 console = Console()
 err_console = Console(stderr=True)
@@ -97,6 +110,21 @@ def create_inspector(
     return JarInspector(cache=cache, event_sink=event_sink)
 
 
+def create_loader_registry() -> LoaderRegistry:
+    """Build the default ``LoaderRegistry`` (overridable in tests)."""
+    return create_default_loader_registry()
+
+
+def create_loader_installer(
+    *,
+    cache_dir: Path | None = None,
+    event_sink: RichEventSink | None = None,
+) -> LoaderInstaller:
+    """Build the default ``LoaderInstaller`` (overridable in tests)."""
+    cache = BlobCache(cache_dir) if cache_dir is not None else BlobCache()
+    return LoaderInstaller(cache=cache, event_sink=event_sink)
+
+
 def _manifest_path(project_dir: Path) -> Path:
     return project_dir / DEFAULT_MANIFEST_NAME
 
@@ -131,6 +159,13 @@ def init(
         InstallSide,
         typer.Option("--side", help="Target side (client, server, both)."),
     ] = InstallSide.CLIENT,
+    manage_loader: Annotated[
+        bool,
+        typer.Option(
+            "--manage-loader/--no-manage-loader",
+            help="Manage and install the mod loader alongside mods.",
+        ),
+    ] = True,
     force: Annotated[
         bool,
         typer.Option("--force", "-f", help="Overwrite an existing modlist.toml."),
@@ -153,6 +188,7 @@ def init(
             loader=loader,
             loader_version=loader_version,
             side=side,
+            manage_loader=manage_loader,
         )
     )
     save_manifest(manifest, manifest_file)
@@ -200,6 +236,18 @@ def add(
         Path | None,
         typer.Option("--mods-dir", help="Target mods/ directory (defaults to <dir>/mods)."),
     ] = None,
+    mods_only: Annotated[
+        bool,
+        typer.Option("--mods-only", help="Skip resolving/installing the mod loader."),
+    ] = False,
+    game_dir: Annotated[
+        Path | None,
+        typer.Option("--game-dir", help="Shared Minecraft client runtime directory."),
+    ] = None,
+    java: Annotated[
+        Path | None,
+        typer.Option("--java", help="Explicit path to Java executable (Forge/NeoForge/Quilt)."),
+    ] = None,
     inspect: Annotated[
         InspectOption,
         typer.Option("--inspect", help="Fallback .jar inspection mode (auto, always, never)."),
@@ -219,6 +267,9 @@ def add(
                 no_lock=no_lock,
                 no_install=no_install,
                 mods_dir=mods_dir,
+                mods_only=mods_only,
+                game_dir=game_dir,
+                java=java,
                 inspect_mode=inspect.value,
                 verbose=verbose,
             )
@@ -239,6 +290,9 @@ async def _add_async(
     no_lock: bool,
     no_install: bool,
     mods_dir: Path | None,
+    mods_only: bool,
+    game_dir: Path | None,
+    java: Path | None,
     inspect_mode: InspectMode,
     verbose: bool,
 ) -> None:
@@ -294,12 +348,17 @@ async def _add_async(
         if no_lock:
             return
 
-        async with create_inspector(event_sink=sink) as inspector:
+        manage_loader = manifest.instance.manage_loader and not mods_only
+        async with (
+            create_inspector(event_sink=sink) as inspector,
+            create_loader_registry() as loader_registry,
+        ):
             resolver = DependencyResolver(
                 registry,
                 event_sink=sink,
                 inspector=inspector,
                 inspect_mode=inspect_mode,
+                loader_registry=loader_registry if manage_loader else None,
             )
             resolution = await resolver.resolve(manifest)
         for warning in resolution.warnings:
@@ -310,6 +369,15 @@ async def _add_async(
         )
 
     if not no_install:
+        if manifest.instance.manage_loader and not mods_only:
+            await _ensure_loader_installed(
+                lockfile=resolution.lockfile,
+                side=manifest.instance.side,
+                project_dir=project_dir,
+                game_dir=game_dir,
+                java=java,
+                sink=sink,
+            )
         target_mods_dir = (mods_dir or (project_dir / "mods")).resolve()
         async with create_download_manager(event_sink=sink) as downloader:
             summary = await downloader.install_lockfile(resolution.lockfile, target_mods_dir)
@@ -342,13 +410,25 @@ def install(
         bool,
         typer.Option("--sync/--no-sync", help="Remove stale .jar files not in mods.lock."),
     ] = True,
+    mods_only: Annotated[
+        bool,
+        typer.Option("--mods-only", help="Install mods only without installing the mod loader."),
+    ] = False,
+    game_dir: Annotated[
+        Path | None,
+        typer.Option("--game-dir", help="Shared Minecraft client runtime directory."),
+    ] = None,
+    java: Annotated[
+        Path | None,
+        typer.Option("--java", help="Explicit path to Java executable (Forge/NeoForge/Quilt)."),
+    ] = None,
     inspect: Annotated[
         InspectOption,
         typer.Option("--inspect", help="Fallback .jar inspection mode (auto, always, never)."),
     ] = InspectOption.AUTO,
     verbose: Annotated[bool, typer.Option("--verbose", help="Show detailed progress.")] = False,
 ) -> None:
-    """Install verified mods from ``mods.lock`` (resolving first if needed)."""
+    """Install verified mods and mod loader from ``mods.lock`` (resolving first if needed)."""
     try:
         asyncio.run(
             _install_async(
@@ -358,6 +438,9 @@ def install(
                 frozen=frozen,
                 force_resolve=resolve,
                 sync=sync,
+                mods_only=mods_only,
+                game_dir=game_dir,
+                java=java,
                 inspect_mode=inspect.value,
                 verbose=verbose,
             )
@@ -375,6 +458,9 @@ async def _install_async(
     frozen: bool,
     force_resolve: bool,
     sync: bool,
+    mods_only: bool,
+    game_dir: Path | None,
+    java: Path | None,
     inspect_mode: InspectMode,
     verbose: bool,
 ) -> None:
@@ -389,6 +475,7 @@ async def _install_async(
     if lock_file.exists():
         lockfile = load_lockfile(lock_file)
 
+    manage_loader = manifest.instance.manage_loader and not mods_only
     needs_resolve = force_resolve or lockfile is None or lockfile.manifest_hash != expected_hash
     if needs_resolve:
         if frozen:
@@ -402,12 +489,14 @@ async def _install_async(
         async with (
             create_registry() as registry,
             create_inspector(event_sink=sink) as inspector,
+            create_loader_registry() as loader_registry,
         ):
             resolver = DependencyResolver(
                 registry,
                 event_sink=sink,
                 inspector=inspector,
                 inspect_mode=inspect_mode,
+                loader_registry=loader_registry if manage_loader else None,
             )
             resolution = await resolver.resolve(manifest, existing_lockfile=lockfile)
             for warning in resolution.warnings:
@@ -417,6 +506,16 @@ async def _install_async(
             console.print(f"[green]Updated[/green] {lock_file}")
 
     assert lockfile is not None
+    if manage_loader:
+        await _ensure_loader_installed(
+            lockfile=lockfile,
+            side=side or lockfile.side,
+            project_dir=project_dir,
+            game_dir=game_dir,
+            java=java,
+            sink=sink,
+        )
+
     target_mods_dir = (mods_dir or (project_dir / "mods")).resolve()
     async with create_download_manager(event_sink=sink) as downloader:
         summary = await downloader.install_lockfile(
@@ -450,6 +549,18 @@ def update(
         bool,
         typer.Option("--sync/--no-sync", help="Remove stale .jar files not in mods.lock."),
     ] = True,
+    mods_only: Annotated[
+        bool,
+        typer.Option("--mods-only", help="Skip resolving/installing the mod loader."),
+    ] = False,
+    game_dir: Annotated[
+        Path | None,
+        typer.Option("--game-dir", help="Shared Minecraft client runtime directory."),
+    ] = None,
+    java: Annotated[
+        Path | None,
+        typer.Option("--java", help="Explicit path to Java executable (Forge/NeoForge/Quilt)."),
+    ] = None,
     inspect: Annotated[
         InspectOption,
         typer.Option("--inspect", help="Fallback .jar inspection mode (auto, always, never)."),
@@ -465,6 +576,9 @@ def update(
                 mods_dir=mods_dir,
                 no_install=no_install,
                 sync=sync,
+                mods_only=mods_only,
+                game_dir=game_dir,
+                java=java,
                 inspect_mode=inspect.value,
                 verbose=verbose,
             )
@@ -481,6 +595,9 @@ async def _update_async(
     mods_dir: Path | None,
     no_install: bool,
     sync: bool,
+    mods_only: bool,
+    game_dir: Path | None,
+    java: Path | None,
     inspect_mode: InspectMode,
     verbose: bool,
 ) -> None:
@@ -491,16 +608,19 @@ async def _update_async(
     manifest = load_manifest(manifest_file)
     old_lock = load_lockfile(lock_file) if lock_file.exists() else None
     upgrade_targets = set(mods) if mods else None
+    manage_loader = manifest.instance.manage_loader and not mods_only
 
     async with (
         create_registry() as registry,
         create_inspector(event_sink=sink) as inspector,
+        create_loader_registry() as loader_registry,
     ):
         resolver = DependencyResolver(
             registry,
             event_sink=sink,
             inspector=inspector,
             inspect_mode=inspect_mode,
+            loader_registry=loader_registry if manage_loader else None,
         )
         resolution = await resolver.resolve(
             manifest,
@@ -515,6 +635,15 @@ async def _update_async(
     _print_lock_diff(old_lock, new_lock)
 
     if not no_install:
+        if manage_loader:
+            await _ensure_loader_installed(
+                lockfile=new_lock,
+                side=manifest.instance.side,
+                project_dir=project_dir,
+                game_dir=game_dir,
+                java=java,
+                sink=sink,
+            )
         target_mods_dir = (mods_dir or (project_dir / "mods")).resolve()
         async with create_download_manager(event_sink=sink) as downloader:
             summary = await downloader.install_lockfile(new_lock, target_mods_dir, sync=sync)
@@ -784,6 +913,344 @@ def _format_locked_sources(pkg: LockedPackage) -> str:
     if not alt_sources:
         return pkg.source.value
     return f"{pkg.source.value} (+{', '.join(alt_sources)})"
+
+
+async def _resolve_loader_for_command(
+    *,
+    mc_version: str,
+    loader: ModLoader,
+    loader_version: str | None,
+    side: InstallSide,
+) -> LoaderArtifact:
+    async with create_loader_registry() as registry:
+        provider = registry.get(loader)
+        resolved = await provider.resolve_version(mc_version, pinned=loader_version)
+        return await provider.get_artifact(mc_version, resolved.version, side=side)
+
+
+async def _ensure_loader_installed(
+    *,
+    lockfile: Lockfile,
+    side: InstallSide,
+    project_dir: Path,
+    game_dir: Path | None,
+    java: Path | None,
+    sink: RichEventSink,
+    force: bool = False,
+) -> None:
+    artifact: LockedLoader | LoaderArtifact
+    if lockfile.loader_artifact is not None and lockfile.loader_artifact.side is side:
+        artifact = lockfile.loader_artifact
+    else:
+        artifact = await _resolve_loader_for_command(
+            mc_version=lockfile.minecraft_version,
+            loader=lockfile.loader,
+            loader_version=lockfile.loader_version,
+            side=side,
+        )
+
+    async with create_loader_installer(event_sink=sink) as installer:
+        result = await installer.install(
+            artifact,
+            runtime_dir=game_dir,
+            server_dir=project_dir,
+            java_path=java,
+            force=force,
+        )
+
+    status = "already installed" if result.already_installed else "installed"
+    detail = result.profile_id or (
+        result.artifact_path.name if result.artifact_path is not None else str(result.target_dir)
+    )
+    console.print(
+        f"[bold]Loader:[/bold] {result.loader.value} {result.version} "
+        f"({status} -> {detail})"
+    )
+
+
+@loader_app.command(name="list")
+def loader_list(
+    mc: Annotated[
+        str | None,
+        typer.Option("--mc", "-m", help="Minecraft version (defaults to modlist.toml if present)."),
+    ] = None,
+    loader: Annotated[
+        ModLoader | None,
+        typer.Option("--loader", "-l", help="Mod loader (defaults to modlist.toml if present)."),
+    ] = None,
+    project_dir: Annotated[
+        Path,
+        typer.Option("--dir", "-d", help="Directory containing modlist.toml."),
+    ] = Path("."),
+    show_all: Annotated[
+        bool,
+        typer.Option("--all", help="Include unstable/beta loader releases."),
+    ] = False,
+    limit: Annotated[int, typer.Option("--limit", min=1, max=100)] = 20,
+) -> None:
+    """List available mod loader versions for a Minecraft version."""
+    try:
+        resolved_mc = mc
+        resolved_loader = loader
+        manifest_file = _manifest_path(project_dir.resolve())
+        if (resolved_mc is None or resolved_loader is None) and manifest_file.exists():
+            manifest = load_manifest(manifest_file)
+            resolved_mc = resolved_mc or manifest.instance.minecraft_version
+            resolved_loader = resolved_loader or manifest.instance.loader
+        if resolved_mc is None or resolved_loader is None:
+            raise McpmError(
+                "Specify --mc and --loader, or run inside a directory containing modlist.toml."
+            )
+        asyncio.run(
+            _loader_list_async(
+                mc_version=resolved_mc,
+                loader=resolved_loader,
+                stable_only=not show_all,
+                limit=limit,
+            )
+        )
+    except McpmError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+
+async def _loader_list_async(
+    *,
+    mc_version: str,
+    loader: ModLoader,
+    stable_only: bool,
+    limit: int,
+) -> None:
+    async with create_loader_registry() as registry:
+        provider = registry.get(loader)
+        versions = await provider.list_versions(mc_version, stable_only=stable_only)
+
+    if not versions:
+        console.print(
+            f"[yellow]No {loader.value} versions found for Minecraft {mc_version}.[/yellow]"
+        )
+        return
+
+    table = Table(title=f"{loader.value} versions for Minecraft {mc_version}")
+    table.add_column("Version", style="bold green")
+    table.add_column("Stable")
+    table.add_column("Recommended", style="cyan")
+    for ver in versions[:limit]:
+        table.add_row(
+            ver.version,
+            "yes" if ver.stable else "no",
+            "yes" if ver.recommended else "",
+        )
+    console.print(table)
+
+
+@loader_app.command(name="download")
+def loader_download(
+    project_dir: Annotated[
+        Path,
+        typer.Option("--dir", "-d", help="Directory containing modlist.toml / mods.lock."),
+    ] = Path("."),
+    out_dir: Annotated[
+        Path | None,
+        typer.Option("--out", "-o", help="Output directory for downloaded loader artifact."),
+    ] = None,
+    mc: Annotated[
+        str | None,
+        typer.Option("--mc", "-m", help="Override Minecraft version."),
+    ] = None,
+    loader: Annotated[
+        ModLoader | None,
+        typer.Option("--loader", "-l", help="Override mod loader."),
+    ] = None,
+    version: Annotated[
+        str | None,
+        typer.Option("--version", "-v", help="Explicit loader version to download."),
+    ] = None,
+    side: Annotated[
+        InstallSide | None,
+        typer.Option("--side", help="Artifact target side (client, server, both)."),
+    ] = None,
+    verbose: Annotated[bool, typer.Option("--verbose", help="Show detailed progress.")] = False,
+) -> None:
+    """Download and verify the mod loader artifact/installer jar without executing Java."""
+    try:
+        asyncio.run(
+            _loader_download_async(
+                project_dir=project_dir.resolve(),
+                out_dir=out_dir,
+                mc=mc,
+                loader=loader,
+                version=version,
+                side=side,
+                verbose=verbose,
+            )
+        )
+    except McpmError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+
+async def _loader_download_async(
+    *,
+    project_dir: Path,
+    out_dir: Path | None,
+    mc: str | None,
+    loader: ModLoader | None,
+    version: str | None,
+    side: InstallSide | None,
+    verbose: bool,
+) -> None:
+    sink = RichEventSink(console, verbose=verbose)
+    target_dir = (out_dir or project_dir).resolve()
+    artifact = await _resolve_artifact_from_context(
+        project_dir=project_dir,
+        mc=mc,
+        loader=loader,
+        version=version,
+        side=side,
+    )
+    async with create_loader_installer(event_sink=sink) as installer:
+        saved_path = await installer.download_artifact(artifact, target_dir)
+    console.print(f"[green]Saved[/green] {saved_path}")
+
+
+@loader_app.command(name="install")
+def loader_install(
+    project_dir: Annotated[
+        Path,
+        typer.Option("--dir", "-d", help="Directory containing modlist.toml / mods.lock."),
+    ] = Path("."),
+    game_dir: Annotated[
+        Path | None,
+        typer.Option("--game-dir", help="Shared Minecraft client runtime directory."),
+    ] = None,
+    mc: Annotated[
+        str | None,
+        typer.Option("--mc", "-m", help="Override Minecraft version."),
+    ] = None,
+    loader: Annotated[
+        ModLoader | None,
+        typer.Option("--loader", "-l", help="Override mod loader."),
+    ] = None,
+    version: Annotated[
+        str | None,
+        typer.Option("--version", "-v", help="Explicit loader version to install."),
+    ] = None,
+    side: Annotated[
+        InstallSide | None,
+        typer.Option("--side", help="Target side (client, server, both)."),
+    ] = None,
+    java: Annotated[
+        Path | None,
+        typer.Option("--java", help="Explicit path to Java executable."),
+    ] = None,
+    force: Annotated[
+        bool,
+        typer.Option("--force", "-f", help="Re-install even if already present."),
+    ] = False,
+    verbose: Annotated[bool, typer.Option("--verbose", help="Show detailed progress.")] = False,
+) -> None:
+    """Install or repair the mod loader runtime without touching ``mods/``."""
+    try:
+        asyncio.run(
+            _loader_install_async(
+                project_dir=project_dir.resolve(),
+                game_dir=game_dir,
+                mc=mc,
+                loader=loader,
+                version=version,
+                side=side,
+                java=java,
+                force=force,
+                verbose=verbose,
+            )
+        )
+    except McpmError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+
+async def _loader_install_async(
+    *,
+    project_dir: Path,
+    game_dir: Path | None,
+    mc: str | None,
+    loader: ModLoader | None,
+    version: str | None,
+    side: InstallSide | None,
+    java: Path | None,
+    force: bool,
+    verbose: bool,
+) -> None:
+    sink = RichEventSink(console, verbose=verbose)
+    artifact = await _resolve_artifact_from_context(
+        project_dir=project_dir,
+        mc=mc,
+        loader=loader,
+        version=version,
+        side=side,
+    )
+    async with create_loader_installer(event_sink=sink) as installer:
+        result = await installer.install(
+            artifact,
+            runtime_dir=game_dir,
+            server_dir=project_dir,
+            java_path=java,
+            force=force,
+        )
+    status = "already installed" if result.already_installed else "installed"
+    detail = result.profile_id or (
+        result.artifact_path.name if result.artifact_path is not None else str(result.target_dir)
+    )
+    console.print(
+        f"[green]Loader {status}:[/green] {result.loader.value} {result.version} ({detail})"
+    )
+
+
+async def _resolve_artifact_from_context(
+    *,
+    project_dir: Path,
+    mc: str | None,
+    loader: ModLoader | None,
+    version: str | None,
+    side: InstallSide | None,
+) -> LockedLoader | LoaderArtifact:
+    manifest_file = _manifest_path(project_dir)
+    lock_file = _lockfile_path(project_dir)
+
+    manifest = load_manifest(manifest_file) if manifest_file.exists() else None
+    lockfile = load_lockfile(lock_file) if lock_file.exists() else None
+
+    target_mc = mc or (manifest.instance.minecraft_version if manifest else None)
+    target_loader = loader or (manifest.instance.loader if manifest else None)
+    target_side = side or (manifest.instance.side if manifest else InstallSide.CLIENT)
+    target_version = (
+        version
+        or (lockfile.loader_version if lockfile else None)
+        or (manifest.instance.loader_version if manifest else None)
+    )
+
+    if (
+        lockfile is not None
+        and lockfile.loader_artifact is not None
+        and mc is None
+        and loader is None
+        and version is None
+        and lockfile.loader_artifact.side is target_side
+    ):
+        return lockfile.loader_artifact
+
+    if target_mc is None or target_loader is None:
+        raise McpmError(
+            "Specify --mc and --loader, or run inside a directory containing modlist.toml."
+        )
+
+    return await _resolve_loader_for_command(
+        mc_version=target_mc,
+        loader=target_loader,
+        loader_version=target_version,
+        side=target_side,
+    )
 
 
 def _print_install_summary(summary: InstallSummary) -> None:

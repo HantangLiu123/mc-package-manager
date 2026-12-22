@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from resolvelib import AbstractProvider, BaseReporter, ResolutionImpossible, ResolutionTooDeep
 from resolvelib import Resolver as ResolveLibResolver
@@ -13,7 +13,13 @@ from resolvelib.resolvers.criterion import Criterion
 
 from mcpm.core.dedup import CrossPlatformDeduplicator
 from mcpm.core.events import EventKind, EventSink, NullEventSink, ProgressEvent
-from mcpm.core.exceptions import InspectionError, PackageNotFoundError, ResolutionError, SourceError
+from mcpm.core.exceptions import (
+    InspectionError,
+    LoaderError,
+    PackageNotFoundError,
+    ResolutionError,
+    SourceError,
+)
 from mcpm.core.inspector import JarInspector, JarMetadata
 from mcpm.core.models.common import (
     DependencyKind,
@@ -23,12 +29,15 @@ from mcpm.core.models.common import (
     SideRequirement,
     SourceType,
 )
-from mcpm.core.models.lockfile import LockedDependency, LockedPackage, Lockfile
+from mcpm.core.models.lockfile import LockedDependency, LockedLoader, LockedPackage, Lockfile
 from mcpm.core.models.manifest import ModEntry, ModManifest
 from mcpm.core.models.package import PackageProject, PackageRelease, SearchQuery
 from mcpm.core.solver.versions import ModVersion, VersionRange
 from mcpm.core.sources.registry import SourceRegistry
 from mcpm.core.storage import compute_manifest_hash
+
+if TYPE_CHECKING:
+    from mcpm.core.loaders.base import LoaderRegistry
 
 InspectMode = Literal["auto", "always", "never"]
 
@@ -255,12 +264,14 @@ class DependencyResolver:
         deduplicate: bool = True,
         inspector: JarInspector | None = None,
         inspect_mode: InspectMode = "auto",
+        loader_registry: LoaderRegistry | None = None,
     ) -> None:
         self._registry = registry
         self._events: EventSink = event_sink or NullEventSink()
         self._deduplicate = deduplicate
         self._inspector = inspector
         self._inspect_mode: InspectMode = inspect_mode
+        self._loader_registry = loader_registry
 
     async def resolve(
         self,
@@ -283,11 +294,15 @@ class DependencyResolver:
         )
 
         if not active_mods:
+            resolved_loader_ver, locked_loader = await self._resolve_loader_artifact(
+                manifest, constraints=()
+            )
             empty_lock = Lockfile(
                 manifest_hash=compute_manifest_hash(manifest),
                 minecraft_version=manifest.instance.minecraft_version,
                 loader=manifest.instance.loader,
-                loader_version=manifest.instance.loader_version,
+                loader_version=resolved_loader_ver or manifest.instance.loader_version,
+                loader_artifact=locked_loader,
                 side=manifest.instance.side,
                 packages=[],
             )
@@ -330,10 +345,22 @@ class DependencyResolver:
             default_channels=default_channels,
         )
 
+        loader_constraints = [
+            meta.loader_constraint
+            for cand in mapping.values()
+            if (meta := catalog.jar_metadata.get(cand.release.ref.release_key)) is not None
+            and meta.loader_constraint
+        ]
+        resolved_loader_ver, locked_loader = await self._resolve_loader_artifact(
+            manifest, constraints=loader_constraints
+        )
+
         lockfile = _build_lockfile(
             manifest=manifest,
             catalog=catalog,
             mapping=mapping,
+            resolved_loader_version=resolved_loader_ver,
+            locked_loader=locked_loader,
         )
 
         if self._deduplicate:
@@ -353,6 +380,32 @@ class DependencyResolver:
             )
         )
         return ResolutionResult(lockfile=lockfile, warnings=warnings)
+
+    async def _resolve_loader_artifact(
+        self,
+        manifest: ModManifest,
+        *,
+        constraints: Sequence[str],
+    ) -> tuple[str | None, LockedLoader | None]:
+        if self._loader_registry is None or not manifest.instance.manage_loader:
+            return manifest.instance.loader_version, None
+
+        try:
+            provider = self._loader_registry.get(manifest.instance.loader)
+            resolved = await provider.resolve_version(
+                manifest.instance.minecraft_version,
+                pinned=manifest.instance.loader_version,
+                constraints=constraints,
+            )
+            artifact = await provider.get_artifact(
+                manifest.instance.minecraft_version,
+                resolved.version,
+                side=manifest.instance.side,
+            )
+        except LoaderError as exc:
+            raise ResolutionError(str(exc), conflicts=[str(exc)]) from exc
+
+        return resolved.version, artifact.to_locked_loader()
 
     async def _hydrate_catalog(
         self,
@@ -787,6 +840,8 @@ def _build_lockfile(
     manifest: ModManifest,
     catalog: _HydratedCatalog,
     mapping: Mapping[str, ModCandidate],
+    resolved_loader_version: str | None = None,
+    locked_loader: LockedLoader | None = None,
 ) -> Lockfile:
     name_by_id: dict[str, str] = {}
     used_names: set[str] = set()
@@ -870,7 +925,8 @@ def _build_lockfile(
         manifest_hash=compute_manifest_hash(manifest),
         minecraft_version=manifest.instance.minecraft_version,
         loader=manifest.instance.loader,
-        loader_version=manifest.instance.loader_version,
+        loader_version=resolved_loader_version or manifest.instance.loader_version,
+        loader_artifact=locked_loader,
         side=manifest.instance.side,
         packages=locked_packages,
     )

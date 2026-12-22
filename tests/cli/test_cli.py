@@ -127,19 +127,19 @@ def test_cli_init_add_install_frozen_update_and_list(
             return_value=httpx.Response(200, content=JAR_V2)
         )
 
-        # 2. mcpm add sodium
+        # 2. mcpm add sodium (--mods-only tests mod-only flow cleanly)
         res_add = runner.invoke(
             cli_module.app,
-            ["add", "sodium", "--dir", str(project_dir)],
+            ["add", "sodium", "--dir", str(project_dir), "--mods-only"],
         )
         assert res_add.exit_code == 0, res_add.output
         assert (project_dir / "mods.lock").is_file()
         assert (project_dir / "mods" / "sodium-0.6.0.jar").read_bytes() == JAR_V1
 
-        # 3. mcpm install --frozen (passes when lockfile is in sync)
+        # 3. mcpm install --frozen --mods-only (passes when lockfile is in sync)
         res_install = runner.invoke(
             cli_module.app,
-            ["install", "--dir", str(project_dir), "--frozen"],
+            ["install", "--dir", str(project_dir), "--frozen", "--mods-only"],
         )
         assert res_install.exit_code == 0, res_install.output
 
@@ -149,9 +149,11 @@ def test_cli_init_add_install_frozen_update_and_list(
         assert "sodium" in res_list.output
         assert "0.6.0" in res_list.output
 
-        # 5. mcpm update (new release 0.6.5 appears -> upgrades and syncs mods/)
+        # 5. mcpm update --mods-only (new release 0.6.5 appears -> upgrades and syncs mods/)
         versions_route.mock(return_value=httpx.Response(200, json=[v2_json, v1_json]))
-        res_update = runner.invoke(cli_module.app, ["update", "--dir", str(project_dir)])
+        res_update = runner.invoke(
+            cli_module.app, ["update", "--dir", str(project_dir), "--mods-only"]
+        )
         assert res_update.exit_code == 0, res_update.output
         assert "0.6.5" in res_update.output
         assert (project_dir / "mods" / "sodium-0.6.5.jar").read_bytes() == JAR_V2
@@ -231,7 +233,7 @@ def test_cli_add_direct_url_and_multisource_search(
 
         res_add = runner.invoke(
             cli_module.app,
-            ["add", direct_url, "--dir", str(project_dir), "--no-install"],
+            ["add", direct_url, "--dir", str(project_dir), "--no-install", "--mods-only"],
         )
         assert res_add.exit_code == 0, res_add.output
         assert "custom-mod" in (project_dir / "modlist.toml").read_text(encoding="utf-8")
@@ -265,5 +267,144 @@ def test_cli_inspect_local_jar(tmp_path: Path) -> None:
     assert "sample-mod" in res.output
     assert "fabric-api" in res.output
     assert ">=0.110.0" in res.output
+
+
+def test_cli_loader_commands_and_default_on_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections.abc import Callable
+
+    from mcpm.core.loaders import (
+        FABRIC_META_BASE,
+        FabricLoaderProvider,
+        LoaderInstaller,
+        LoaderRegistry,
+        default_profile_id,
+    )
+    from mcpm.core.models import ModLoader
+
+    project_dir = tmp_path / "loader-pack"
+    project_dir.mkdir()
+    runtime_dir = tmp_path / "runtime"
+    cache_dir = tmp_path / "cache"
+
+    class _FakeClientBackend:
+        def __init__(self) -> None:
+            self.install_count = 0
+
+        def install_client_loader(
+            self,
+            *,
+            loader: ModLoader,
+            mc_version: str,
+            loader_version: str,
+            runtime_dir: Path,
+            java: Path | None,
+            on_status: Callable[[str], None],
+            on_progress: Callable[[int], None],
+            on_max: Callable[[int], None],
+        ) -> str:
+            self.install_count += 1
+            pid = default_profile_id(loader, mc_version, loader_version)
+            ver_dir = runtime_dir / "versions" / pid
+            ver_dir.mkdir(parents=True, exist_ok=True)
+            (ver_dir / f"{pid}.json").write_text("{}", encoding="utf-8")
+            return pid
+
+    backend = _FakeClientBackend()
+    monkeypatch.setattr(
+        cli_module,
+        "create_loader_registry",
+        lambda: LoaderRegistry([FabricLoaderProvider()]),
+    )
+    monkeypatch.setattr(
+        cli_module,
+        "create_loader_installer",
+        lambda *, cache_dir=cache_dir, event_sink=None: LoaderInstaller(
+            cache=BlobCache(cache_dir),
+            client_backend=backend,
+            event_sink=event_sink,
+        ),
+    )
+    monkeypatch.setattr(
+        cli_module,
+        "create_download_manager",
+        lambda *, cache_dir=cache_dir, event_sink=None: DownloadManager(
+            cache=BlobCache(cache_dir),
+            event_sink=event_sink,
+        ),
+    )
+
+    runner.invoke(
+        cli_module.app,
+        ["init", "--dir", str(project_dir), "--mc", "1.21.4", "--loader", "fabric"],
+    )
+
+    server_jar = b"PK\x03\x04fabric-server-jar"
+    with respx.mock() as router:
+        router.get(f"{FABRIC_META_BASE}/versions/loader/1.21.4").mock(
+            return_value=httpx.Response(
+                200,
+                json=[{"loader": {"version": "0.16.10", "stable": True}}],
+            )
+        )
+        router.get(f"{FABRIC_META_BASE}/versions/installer").mock(
+            return_value=httpx.Response(
+                200,
+                json=[{"version": "1.0.1", "stable": True}],
+            )
+        )
+        router.get(f"{FABRIC_META_BASE}/versions/loader/1.21.4/0.16.10/1.0.1/server/jar").mock(
+            return_value=httpx.Response(200, content=server_jar)
+        )
+
+        # 1. mcpm loader list
+        res_list = runner.invoke(
+            cli_module.app, ["loader", "list", "--mc", "1.21.4", "--loader", "fabric"]
+        )
+        assert res_list.exit_code == 0, res_list.output
+        assert "0.16.10" in res_list.output
+
+        # 2. Default-on mcpm install installs loader into shared runtime_dir
+        res_install = runner.invoke(
+            cli_module.app,
+            ["install", "--dir", str(project_dir), "--game-dir", str(runtime_dir)],
+        )
+        assert res_install.exit_code == 0, res_install.output
+        assert backend.install_count == 1
+        assert (
+            runtime_dir
+            / "versions"
+            / "fabric-loader-0.16.10-1.21.4"
+            / "fabric-loader-0.16.10-1.21.4.json"
+        ).is_file()
+
+        # 3. Second install is idempotent (does not reinstall loader)
+        res_install2 = runner.invoke(
+            cli_module.app,
+            ["install", "--dir", str(project_dir), "--game-dir", str(runtime_dir)],
+        )
+        assert res_install2.exit_code == 0, res_install2.output
+        assert backend.install_count == 1
+
+        # 4. mcpm loader download --side server
+        out_dir = tmp_path / "dl"
+        res_dl = runner.invoke(
+            cli_module.app,
+            [
+                "loader",
+                "download",
+                "--dir",
+                str(project_dir),
+                "--side",
+                "server",
+                "--out",
+                str(out_dir),
+            ],
+        )
+        assert res_dl.exit_code == 0, res_dl.output
+        expected_jar = out_dir / "fabric-server-mc.1.21.4-loader.0.16.10-launcher.1.0.1.jar"
+        assert expected_jar.read_bytes() == server_jar
+
 
 

@@ -13,7 +13,7 @@ from pydantic import ValidationError
 
 from mcpm.core.exceptions import LockfileError, ManifestError
 from mcpm.core.models.common import InstallSide, ReleaseChannel, SourceType
-from mcpm.core.models.lockfile import LockedPackage, Lockfile
+from mcpm.core.models.lockfile import LockedLoader, LockedPackage, Lockfile
 from mcpm.core.models.manifest import ModEntry, ModManifest
 
 DEFAULT_MANIFEST_NAME = "modlist.toml"
@@ -62,6 +62,8 @@ def save_manifest(manifest: ModManifest, path: Path) -> None:
     if manifest.instance.loader_version is not None:
         instance_tbl["loader_version"] = manifest.instance.loader_version
     instance_tbl["side"] = manifest.instance.side.value
+    if not manifest.instance.manage_loader:
+        instance_tbl["manage_loader"] = False
     doc["instance"] = instance_tbl
 
     sources_tbl = tomlkit.table()
@@ -167,6 +169,8 @@ def save_lockfile(lockfile: Lockfile, path: Path) -> None:
     if canonical.loader_version is not None:
         doc["loader_version"] = canonical.loader_version
     doc["side"] = canonical.side.value
+    if canonical.loader_artifact is not None:
+        doc["loader_artifact"] = _locked_loader_to_tomlkit(canonical.loader_artifact)
 
     if canonical.packages:
         packages_aot = tomlkit.aot()
@@ -200,6 +204,34 @@ def _mod_entry_to_tomlkit(entry: ModEntry) -> Any:
         tbl["optional"] = True
     if not entry.enabled:
         tbl["enabled"] = False
+    return tbl
+
+
+def _locked_loader_to_tomlkit(loader_artifact: LockedLoader) -> Any:
+    tbl = tomlkit.table()
+    tbl["loader"] = loader_artifact.loader.value
+    tbl["version"] = loader_artifact.version
+    tbl["minecraft_version"] = loader_artifact.minecraft_version
+    tbl["side"] = loader_artifact.side.value
+    tbl["artifact_kind"] = loader_artifact.artifact_kind
+    tbl["filename"] = loader_artifact.filename
+    tbl["url"] = str(loader_artifact.url)
+    if loader_artifact.installer_version is not None:
+        tbl["installer_version"] = loader_artifact.installer_version
+    if loader_artifact.profile_id is not None:
+        tbl["profile_id"] = loader_artifact.profile_id
+
+    hashes_tbl = tomlkit.inline_table()
+    if loader_artifact.hashes.sha512 is not None:
+        hashes_tbl["sha512"] = loader_artifact.hashes.sha512
+    if loader_artifact.hashes.sha256 is not None:
+        hashes_tbl["sha256"] = loader_artifact.hashes.sha256
+    if loader_artifact.hashes.sha1 is not None:
+        hashes_tbl["sha1"] = loader_artifact.hashes.sha1
+    if loader_artifact.hashes.murmur2 is not None:
+        hashes_tbl["murmur2"] = loader_artifact.hashes.murmur2
+    if hashes_tbl:
+        tbl["hashes"] = hashes_tbl
     return tbl
 
 

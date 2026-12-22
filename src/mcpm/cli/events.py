@@ -17,14 +17,23 @@ class RichEventSink:
     async def emit(self, event: ProgressEvent) -> None:
         if event.kind is EventKind.WARNING:
             self._console.print(f"[yellow]Warning:[/yellow] {event.message}")
-        elif event.kind in (EventKind.RESOLVE_STARTED, EventKind.DOWNLOAD_STARTED):
+        elif event.kind in (
+            EventKind.RESOLVE_STARTED,
+            EventKind.DOWNLOAD_STARTED,
+            EventKind.LOADER_STARTED,
+        ):
             self._console.print(f"[cyan]•[/cyan] {event.message}")
-        elif event.kind in (EventKind.RESOLVE_FINISHED, EventKind.DOWNLOAD_FINISHED):
+        elif event.kind in (
+            EventKind.RESOLVE_FINISHED,
+            EventKind.DOWNLOAD_FINISHED,
+            EventKind.LOADER_FINISHED,
+        ):
             self._console.print(f"[green]✓[/green] {event.message}")
         elif self._verbose and event.kind in (
             EventKind.RESOLVE_PACKAGE,
             EventKind.INSPECT_STARTED,
             EventKind.INSPECT_FINISHED,
+            EventKind.LOADER_PROGRESS,
             EventKind.INFO,
         ):
             self._console.print(f"  [dim]{event.message}[/dim]")

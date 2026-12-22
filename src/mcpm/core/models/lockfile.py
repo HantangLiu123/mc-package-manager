@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field, HttpUrl
 
@@ -16,6 +17,23 @@ from mcpm.core.models.common import (
     SourceType,
 )
 from mcpm.core.models.package import EmbeddedMod
+
+LoaderArtifactKind = Literal["profile_json", "server_jar", "installer_jar"]
+
+
+class LockedLoader(BaseModel):
+    """Exact mod loader version and downloadable artifact pinned in ``mods.lock``."""
+
+    loader: ModLoader
+    version: str = Field(min_length=1)
+    minecraft_version: str = Field(min_length=1)
+    side: InstallSide = InstallSide.CLIENT
+    artifact_kind: LoaderArtifactKind
+    filename: str = Field(min_length=1)
+    url: HttpUrl
+    hashes: FileHashes = Field(default_factory=FileHashes)
+    installer_version: str | None = None
+    profile_id: str | None = None
 
 
 class LockedDependency(BaseModel):
@@ -79,6 +97,7 @@ class Lockfile(BaseModel):
     minecraft_version: str = Field(min_length=1)
     loader: ModLoader
     loader_version: str | None = None
+    loader_artifact: LockedLoader | None = None
     side: InstallSide = InstallSide.CLIENT
     packages: list[LockedPackage] = Field(default_factory=list)
 

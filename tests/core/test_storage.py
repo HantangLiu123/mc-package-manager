@@ -11,6 +11,7 @@ from mcpm.core.models import (
     InstallSide,
     InstanceConfig,
     LockedDependency,
+    LockedLoader,
     LockedPackage,
     Lockfile,
     ModEntry,
@@ -99,6 +100,17 @@ def test_lockfile_round_trip_is_deterministic(tmp_path: Path) -> None:
         manifest_hash="1" * 64,
         minecraft_version="1.21.4",
         loader=ModLoader.FABRIC,
+        loader_version="0.16.10",
+        loader_artifact=LockedLoader(
+            loader=ModLoader.FABRIC,
+            version="0.16.10",
+            minecraft_version="1.21.4",
+            side=InstallSide.CLIENT,
+            artifact_kind="profile_json",
+            filename="fabric-loader-0.16.10-1.21.4.json",
+            url="https://meta.fabricmc.net/v2/versions/loader/1.21.4/0.16.10/profile/json",
+            profile_id="fabric-loader-0.16.10-1.21.4",
+        ),
         packages=[pkg],
     )
     save_lockfile(lock, lock_path)
@@ -107,6 +119,9 @@ def test_lockfile_round_trip_is_deterministic(tmp_path: Path) -> None:
     assert loaded.manifest_hash == lock.manifest_hash
     assert loaded.minecraft_version == "1.21.4"
     assert loaded.loader is ModLoader.FABRIC
+    assert loaded.loader_version == "0.16.10"
+    assert loaded.loader_artifact is not None
+    assert loaded.loader_artifact.profile_id == "fabric-loader-0.16.10-1.21.4"
     assert len(loaded.packages) == 1
     assert loaded.packages[0].hashes.sha512 == SHA512_A
     assert loaded.packages[0].dependencies[0].name == "fabric-api"
