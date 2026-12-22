@@ -1276,11 +1276,21 @@ async def _resolve_artifact_from_context(
 def auth_login(
     offline: Annotated[
         str | None,
-        typer.Option("--offline", help="Save an offline/dev player profile with this username."),
+        typer.Option(
+            "--offline",
+            metavar="PLAYER_NAME",
+            help=(
+                "Save an offline/dev profile using an in-game Minecraft player name "
+                "(e.g. 'Steve', NOT your Microsoft email; singleplayer / offline servers only)."
+            ),
+        ),
     ] = None,
     client_id: Annotated[
         str | None,
-        typer.Option("--client-id", help="Azure App client ID (or set MCPM_MS_CLIENT_ID)."),
+        typer.Option(
+            "--client-id",
+            help="Azure App client ID for browser Microsoft OAuth (or set MCPM_MS_CLIENT_ID).",
+        ),
     ] = None,
     redirect_uri: Annotated[
         str | None,
@@ -1298,7 +1308,9 @@ def auth_login(
         typer.Option("--no-browser", help="Print the login URL without opening a browser."),
     ] = False,
 ) -> None:
-    """Sign in with a Microsoft Minecraft account (or configure an offline dev profile)."""
+    """Sign in via browser Microsoft OAuth (fetches your Minecraft Java profile automatically),
+    or save an offline in-game player profile with ``--offline``.
+    """
     try:
         asyncio.run(
             _auth_login_async(
@@ -1361,7 +1373,8 @@ def auth_status() -> None:
     if profile is None:
         console.print(
             "[yellow]Not signed in.[/yellow] "
-            "Run 'mcpm auth login' or 'mcpm launch --offline <name>'."
+            "Run 'mcpm auth login' (Microsoft browser OAuth) or "
+            "'mcpm launch --offline <player_name>'."
         )
         return
 
@@ -1411,7 +1424,14 @@ def launch(
     ] = None,
     offline: Annotated[
         str | None,
-        typer.Option("--offline", help="One-shot offline launch username (client only)."),
+        typer.Option(
+            "--offline",
+            metavar="PLAYER_NAME",
+            help=(
+                "One-shot offline in-game Minecraft player name (e.g. 'Steve', "
+                "NOT a Microsoft email; singleplayer / offline servers only)."
+            ),
+        ),
     ] = None,
     java: Annotated[
         Path | None,
