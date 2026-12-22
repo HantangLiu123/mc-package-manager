@@ -9,6 +9,7 @@ description = "Cross-platform Minecraft Mod Package Manager & Launcher"
 requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.28.0",
+    "keyring>=25.0.0",
     "minecraft-launcher-lib>=7.0",
     "pydantic>=2.10.0",
     "resolvelib>=1.1.0",

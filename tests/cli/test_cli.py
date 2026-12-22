@@ -407,4 +407,116 @@ def test_cli_loader_commands_and_default_on_install(
         assert expected_jar.read_bytes() == server_jar
 
 
+def test_cli_auth_and_launch_dry_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    from minecraft_launcher_lib.types import MinecraftOptions
+
+    from mcpm.core.launcher import AuthManager, AuthStore, GameLauncher
+    from mcpm.core.models import InstallSide, LockedLoader, Lockfile, ModLoader
+    from mcpm.core.storage import save_lockfile
+
+    auth_file = tmp_path / "auth.json"
+    monkeypatch.setattr(
+        cli_module,
+        "create_auth_manager",
+        lambda: AuthManager(store=AuthStore(auth_file)),
+    )
+
+    # 1. mcpm auth login --offline Steve / status / logout
+    res_login = runner.invoke(cli_module.app, ["auth", "login", "--offline", "Steve"])
+    assert res_login.exit_code == 0, res_login.output
+    assert "Steve" in res_login.output
+
+    res_status = runner.invoke(cli_module.app, ["auth", "status"])
+    assert res_status.exit_code == 0, res_status.output
+    assert "Steve" in res_status.output
+    assert "offline" in res_status.output
+
+    # 2. mcpm launch --skip-install --dry-run (client)
+    project_dir = tmp_path / "launch-pack"
+    project_dir.mkdir()
+    runtime_dir = tmp_path / "runtime"
+    profile_id = "fabric-loader-0.16.10-1.21.4"
+    ver_dir = runtime_dir / "versions" / profile_id
+    ver_dir.mkdir(parents=True)
+    (ver_dir / f"{profile_id}.json").write_text("{}", encoding="utf-8")
+
+    fake_java = tmp_path / ("java.exe" if sys.platform == "win32" else "java")
+    fake_java.write_text("stub", encoding="utf-8")
+
+    save_lockfile(
+        Lockfile(
+            manifest_hash="0" * 64,
+            minecraft_version="1.21.4",
+            loader=ModLoader.FABRIC,
+            loader_version="0.16.10",
+            loader_artifact=LockedLoader(
+                loader=ModLoader.FABRIC,
+                version="0.16.10",
+                minecraft_version="1.21.4",
+                side=InstallSide.CLIENT,
+                artifact_kind="profile_json",
+                filename=f"{profile_id}.json",
+                url="https://meta.fabricmc.net/v2/versions/loader/1.21.4/0.16.10/profile/json",
+                profile_id=profile_id,
+            ),
+            side=InstallSide.CLIENT,
+        ),
+        project_dir / "mods.lock",
+    )
+
+    class _FakeCmdBackend:
+        def build_client_command(
+            self,
+            *,
+            profile_id: str,
+            runtime_dir: Path,
+            options: MinecraftOptions,
+        ) -> list[str]:
+            return [
+                str(options.get("executablePath", "java")),
+                "-Xmx4096M",
+                "--accessToken",
+                "super-secret-live-token",
+                profile_id,
+            ]
+
+    monkeypatch.setattr(
+        cli_module,
+        "create_game_launcher",
+        lambda *, event_sink=None: GameLauncher(
+            command_backend=_FakeCmdBackend(), event_sink=event_sink
+        ),
+    )
+
+    res_launch = runner.invoke(
+        cli_module.app,
+        [
+            "launch",
+            "--dir",
+            str(project_dir),
+            "--game-dir",
+            str(runtime_dir),
+            "--java",
+            str(fake_java),
+            "--ram",
+            "4096",
+            "--skip-install",
+            "--dry-run",
+        ],
+    )
+    assert res_launch.exit_code == 0, res_launch.output
+    assert profile_id in res_launch.output
+    assert "Steve" in res_launch.output
+    assert "super-secret-live-token" not in res_launch.output
+    assert "<REDACTED>" in res_launch.output
+
+    res_logout = runner.invoke(cli_module.app, ["auth", "logout"])
+    assert res_logout.exit_code == 0, res_logout.output
+
+
+
 

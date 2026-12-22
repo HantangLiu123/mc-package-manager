@@ -27,6 +27,9 @@ class EventKind(StrEnum):
     LOADER_STARTED = "loader.started"
     LOADER_PROGRESS = "loader.progress"
     LOADER_FINISHED = "loader.finished"
+    LAUNCH_STARTED = "launch.started"
+    LAUNCH_OUTPUT = "launch.output"
+    LAUNCH_EXITED = "launch.exited"
     WARNING = "warning"
     INFO = "info"
 

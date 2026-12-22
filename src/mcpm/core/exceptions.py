@@ -91,6 +91,14 @@ class JavaNotFoundError(LoaderError):
     """Raised when an installer or runtime requires a Java executable that could not be found."""
 
 
+class AuthError(McpmError):
+    """Raised when Microsoft OAuth authentication or token refresh fails."""
+
+
+class LaunchError(McpmError):
+    """Raised when preparing or spawning a Minecraft client or server process fails."""
+
+
 class HashMismatchError(DownloadError):
     """Raised when a downloaded or cached file fails cryptographic verification."""
 

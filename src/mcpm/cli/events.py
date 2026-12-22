@@ -17,6 +17,14 @@ class RichEventSink:
     async def emit(self, event: ProgressEvent) -> None:
         if event.kind is EventKind.WARNING:
             self._console.print(f"[yellow]Warning:[/yellow] {event.message}")
+        elif event.kind is EventKind.LAUNCH_OUTPUT:
+            self._console.print(event.message, markup=False, highlight=False)
+        elif event.kind is EventKind.LAUNCH_STARTED:
+            self._console.print(f"[cyan]▶[/cyan] {event.message}")
+        elif event.kind is EventKind.LAUNCH_EXITED:
+            exit_code = event.data.get("exit_code", 0)
+            badge = "[green]✓[/green]" if exit_code == 0 else "[red]✗[/red]"
+            self._console.print(f"{badge} {event.message}")
         elif event.kind in (
             EventKind.RESOLVE_STARTED,
             EventKind.DOWNLOAD_STARTED,

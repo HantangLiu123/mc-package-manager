@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shlex
+import webbrowser
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
@@ -17,6 +19,7 @@ from mcpm.core.dedup import deduplicate_search_results
 from mcpm.core.downloader import BlobCache, DownloadManager, InstallSummary
 from mcpm.core.exceptions import LockfileError, McpmError
 from mcpm.core.inspector import JarInspector, JarMetadata
+from mcpm.core.launcher import AuthManager, GameLauncher, LaunchConfig, redact_launch_command
 from mcpm.core.loaders import (
     LoaderArtifact,
     LoaderInstaller,
@@ -66,7 +69,13 @@ loader_app = typer.Typer(
     help="Discover, download, and install Minecraft mod loaders (Fabric, NeoForge, Forge, Quilt).",
     no_args_is_help=True,
 )
+auth_app = typer.Typer(
+    name="auth",
+    help="Manage Minecraft Microsoft OAuth or offline player accounts.",
+    no_args_is_help=True,
+)
 app.add_typer(loader_app, name="loader")
+app.add_typer(auth_app, name="auth")
 
 console = Console()
 err_console = Console(stderr=True)
@@ -123,6 +132,16 @@ def create_loader_installer(
     """Build the default ``LoaderInstaller`` (overridable in tests)."""
     cache = BlobCache(cache_dir) if cache_dir is not None else BlobCache()
     return LoaderInstaller(cache=cache, event_sink=event_sink)
+
+
+def create_auth_manager() -> AuthManager:
+    """Build the default ``AuthManager`` (overridable in tests)."""
+    return AuthManager()
+
+
+def create_game_launcher(*, event_sink: RichEventSink | None = None) -> GameLauncher:
+    """Build the default ``GameLauncher`` (overridable in tests)."""
+    return GameLauncher(event_sink=event_sink)
 
 
 def _manifest_path(project_dir: Path) -> Path:
@@ -1251,6 +1270,297 @@ async def _resolve_artifact_from_context(
         loader_version=target_version,
         side=target_side,
     )
+
+
+@auth_app.command(name="login")
+def auth_login(
+    offline: Annotated[
+        str | None,
+        typer.Option("--offline", help="Save an offline/dev player profile with this username."),
+    ] = None,
+    client_id: Annotated[
+        str | None,
+        typer.Option("--client-id", help="Azure App client ID (or set MCPM_MS_CLIENT_ID)."),
+    ] = None,
+    redirect_uri: Annotated[
+        str | None,
+        typer.Option("--redirect-uri", help="OAuth redirect URI (or set MCPM_MS_REDIRECT_URI)."),
+    ] = None,
+    callback: Annotated[
+        str | None,
+        typer.Option(
+            "--callback",
+            help="Redirect callback URL or authorization code (non-interactive mode).",
+        ),
+    ] = None,
+    no_browser: Annotated[
+        bool,
+        typer.Option("--no-browser", help="Print the login URL without opening a browser."),
+    ] = False,
+) -> None:
+    """Sign in with a Microsoft Minecraft account (or configure an offline dev profile)."""
+    try:
+        asyncio.run(
+            _auth_login_async(
+                offline=offline,
+                client_id=client_id,
+                redirect_uri=redirect_uri,
+                callback=callback,
+                no_browser=no_browser,
+            )
+        )
+    except McpmError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+
+async def _auth_login_async(
+    *,
+    offline: str | None,
+    client_id: str | None,
+    redirect_uri: str | None,
+    callback: str | None,
+    no_browser: bool,
+) -> None:
+    manager = create_auth_manager()
+    if offline is not None:
+        profile = manager.save_offline_account(offline)
+        console.print(
+            f"[green]Saved offline profile:[/green] [bold]{profile.username}[/bold] "
+            f"(UUID: {profile.uuid})"
+        )
+        return
+
+    session = manager.start_microsoft_login(client_id=client_id, redirect_uri=redirect_uri)
+    console.print("[cyan]Open this URL to sign in with Microsoft:[/cyan]")
+    console.print(session.login_url)
+    if not no_browser and callback is None:
+        webbrowser.open(session.login_url)
+
+    response_input = (
+        callback
+        if callback is not None
+        else typer.prompt("Paste the redirect URL (or authorization code)")
+    )
+    profile = await manager.complete_microsoft_login(session, response_input)
+    console.print(
+        f"[green]Signed in as[/green] [bold]{profile.username}[/bold] "
+        f"(UUID: {profile.uuid}, storage: {profile.token_storage})"
+    )
+
+
+@auth_app.command(name="status")
+def auth_status() -> None:
+    """Show the currently signed-in Minecraft account."""
+    try:
+        profile = create_auth_manager().get_active_account()
+    except McpmError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if profile is None:
+        console.print(
+            "[yellow]Not signed in.[/yellow] "
+            "Run 'mcpm auth login' or 'mcpm launch --offline <name>'."
+        )
+        return
+
+    token_state = (
+        "offline"
+        if profile.account_type == "offline"
+        else ("expired (will auto-refresh)" if profile.is_expired() else "valid")
+    )
+    table = Table(title="Active Minecraft Account")
+    table.add_column("Field", style="cyan")
+    table.add_column("Value")
+    table.add_row("Username", profile.username)
+    table.add_row("UUID", profile.uuid)
+    table.add_row("Type", profile.account_type)
+    table.add_row("Token Storage", profile.token_storage)
+    table.add_row("Token Status", token_state)
+    console.print(table)
+
+
+@auth_app.command(name="logout")
+def auth_logout() -> None:
+    """Remove stored Minecraft credentials from disk."""
+    removed = create_auth_manager().logout()
+    if removed:
+        console.print("[green]Signed out and cleared stored credentials.[/green]")
+    else:
+        console.print("[yellow]No stored credentials found.[/yellow]")
+
+
+@app.command()
+def launch(
+    project_dir: Annotated[
+        Path,
+        typer.Option("--dir", "-d", help="Instance directory containing modlist.toml / mods.lock."),
+    ] = Path("."),
+    game_dir: Annotated[
+        Path | None,
+        typer.Option("--game-dir", help="Shared Minecraft client runtime directory."),
+    ] = None,
+    mods_dir: Annotated[
+        Path | None,
+        typer.Option("--mods-dir", help="Target mods/ directory (defaults to <dir>/mods)."),
+    ] = None,
+    side: Annotated[
+        InstallSide | None,
+        typer.Option("--side", help="Launch as client or dedicated server (defaults to manifest)."),
+    ] = None,
+    offline: Annotated[
+        str | None,
+        typer.Option("--offline", help="One-shot offline launch username (client only)."),
+    ] = None,
+    java: Annotated[
+        Path | None,
+        typer.Option("--java", help="Explicit path to Java executable."),
+    ] = None,
+    ram: Annotated[
+        int | None,
+        typer.Option("--ram", min=256, help="Maximum JVM heap size in MB (-Xmx<mb>M)."),
+    ] = None,
+    min_ram: Annotated[
+        int | None,
+        typer.Option("--min-ram", min=128, help="Initial JVM heap size in MB (-Xms<mb>M)."),
+    ] = None,
+    jvm_arg: Annotated[
+        list[str] | None,
+        typer.Option("--jvm-arg", help="Extra JVM argument (repeatable)."),
+    ] = None,
+    server_address: Annotated[
+        str | None,
+        typer.Option("--server-address", help="Auto-join multiplayer server (host[:port])."),
+    ] = None,
+    world: Annotated[
+        str | None,
+        typer.Option("--world", help="Auto-load singleplayer world name (Quick Play)."),
+    ] = None,
+    nogui: Annotated[
+        bool,
+        typer.Option("--nogui/--gui", help="Pass 'nogui' when launching a dedicated server."),
+    ] = True,
+    skip_install: Annotated[
+        bool,
+        typer.Option("--skip-install", help="Launch immediately without syncing loader/mods."),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Print the resolved launch command without starting Java."),
+    ] = False,
+    verbose: Annotated[bool, typer.Option("--verbose", help="Show detailed progress.")] = False,
+) -> None:
+    """Sync loader + mods (unless ``--skip-install``) and launch Minecraft headlessly."""
+    try:
+        exit_code = asyncio.run(
+            _launch_async(
+                project_dir=project_dir.resolve(),
+                game_dir=game_dir,
+                mods_dir=mods_dir,
+                side=side,
+                offline=offline,
+                java=java,
+                max_ram_mb=ram,
+                min_ram_mb=min_ram,
+                extra_jvm_args=jvm_arg or [],
+                server_address=server_address,
+                world=world,
+                nogui=nogui,
+                skip_install=skip_install,
+                dry_run=dry_run,
+                verbose=verbose,
+            )
+        )
+    except McpmError as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if exit_code != 0:
+        raise typer.Exit(code=exit_code)
+
+
+async def _launch_async(
+    *,
+    project_dir: Path,
+    game_dir: Path | None,
+    mods_dir: Path | None,
+    side: InstallSide | None,
+    offline: str | None,
+    java: Path | None,
+    max_ram_mb: int | None,
+    min_ram_mb: int | None,
+    extra_jvm_args: list[str],
+    server_address: str | None,
+    world: str | None,
+    nogui: bool,
+    skip_install: bool,
+    dry_run: bool,
+    verbose: bool,
+) -> int:
+    sink = RichEventSink(console, verbose=verbose)
+    lock_file = _lockfile_path(project_dir)
+
+    if not skip_install:
+        await _install_async(
+            project_dir=project_dir,
+            mods_dir=mods_dir,
+            side=side,
+            frozen=False,
+            force_resolve=False,
+            sync=True,
+            mods_only=False,
+            game_dir=game_dir,
+            java=java,
+            inspect_mode="auto",
+            verbose=verbose,
+        )
+
+    if not lock_file.exists():
+        raise LockfileError(
+            f"Lockfile {lock_file} not found. Run 'mcpm install' first or omit '--skip-install'."
+        )
+
+    lockfile = load_lockfile(lock_file)
+    target_side = side or lockfile.side
+    config = LaunchConfig(
+        instance_dir=project_dir,
+        runtime_dir=game_dir,
+        side=target_side,
+        java_path=java,
+        min_ram_mb=min_ram_mb,
+        max_ram_mb=max_ram_mb,
+        extra_jvm_args=extra_jvm_args,
+        server_address=server_address,
+        quick_play_singleplayer=world,
+        nogui=nogui,
+    )
+
+    launcher = create_game_launcher(event_sink=sink)
+    if target_side is InstallSide.SERVER:
+        plan = launcher.prepare_server_launch(lockfile, config)
+    else:
+        auth_manager = create_auth_manager()
+        account = await auth_manager.ensure_valid_account(offline_username=offline)
+        plan = launcher.prepare_client_launch(lockfile, config, account)
+
+    if dry_run:
+        table = Table(title="Launch Plan (dry-run)")
+        table.add_column("Field", style="cyan")
+        table.add_column("Value")
+        table.add_row("Side", plan.side.value)
+        table.add_row("Working Dir", str(plan.working_dir))
+        table.add_row("Java", str(plan.java_path))
+        if plan.profile_id:
+            table.add_row("Profile ID", plan.profile_id)
+        if plan.account:
+            table.add_row("Account", f"{plan.account.username} ({plan.account.account_type})")
+        table.add_row("Command", shlex.join(redact_launch_command(plan.command)))
+        console.print(table)
+        return 0
+
+    result = await launcher.launch(plan)
+    return result.exit_code
 
 
 def _print_install_summary(summary: InstallSummary) -> None:
